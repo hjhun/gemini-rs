@@ -1,6 +1,6 @@
 #![cfg(unix)]
 //! Rules installation, delegation to subagents and the guards of a turn.
-use gemini_rs::client::{Client, McpServer, Transport, Ui};
+use gemini_rs::client::{Access, Client, McpServer, Transport, Ui};
 use gemini_rs::permissions::{Permissions, Verdict};
 use gemini_rs::policy::ToolRequest;
 use gemini_rs::verify::Check;
@@ -377,4 +377,69 @@ fn an_allowed_command_runs_without_asking() {
     assert!(c.ui.0.is_empty());
     let answer = c.transport.sent.iter().find(|m| m["id"] == 90).unwrap();
     assert_eq!(answer["result"]["outcome"]["optionId"], "yes");
+}
+#[test]
+fn shift_tab_never_reaches_auto() {
+    let mut access = Access::Default;
+    let steps: Vec<Access> = (0..3)
+        .map(|_| {
+            access = access.next();
+            access
+        })
+        .collect();
+    assert_eq!(steps, [Access::AutoEdit, Access::Plan, Access::Default]);
+    assert_eq!(Access::Auto.next(), Access::Default);
+}
+
+/// Puts one permission request to a client in `access`. Returns the option it
+/// chose and whether the user was asked.
+fn answer_in(access: Access, call: Value) -> (String, bool) {
+    let mut c = client(vec![
+        json!({"id": 1, "result": {}}),
+        permission(90, call),
+        json!({"id": 2, "result": {"stopReason": "end_turn"}}),
+    ]);
+    if access == Access::Plan {
+        c.set_access(access).unwrap();
+    } else {
+        c.transport.incoming.pop_front();
+        c.set_access(access).unwrap();
+        c.transport.incoming[1]["id"] = json!(1);
+    }
+    c.prompt("go").unwrap();
+    let sent = c.transport.sent.iter().find(|m| m["id"] == 90).unwrap();
+    let option = sent["result"]["outcome"]["optionId"].as_str().unwrap();
+    (option.to_string(), !c.ui.0.is_empty())
+}
+
+fn edit_of(path: &str) -> Value {
+    json!({"kind": "edit", "title": "w", "locations": [{"path": path}]})
+}
+
+#[test]
+fn auto_edit_runs_edits_and_asks_about_the_rest() {
+    let granted = ("yes".to_string(), false);
+    let asked = ("no".to_string(), true);
+    assert_eq!(answer_in(Access::AutoEdit, edit_of("a.c")), granted);
+    for call in [
+        json!({"kind": "execute", "title": "make"}),
+        json!({"kind": "delete", "title": "d", "locations": [{"path": "a.c"}]}),
+        json!({"kind": "edit", "title": "no file named"}),
+    ] {
+        assert_eq!(answer_in(Access::AutoEdit, call.clone()), asked, "{call}");
+    }
+    assert_eq!(answer_in(Access::Default, edit_of("a.c")), asked);
+    assert_eq!(answer_in(Access::Plan, edit_of("a.c")), asked);
+}
+
+#[test]
+fn auto_runs_commands_but_what_is_denied_stays_denied() {
+    let granted = ("yes".to_string(), false);
+    let denied = ("no".to_string(), false);
+    let command = |title: &str| json!({"kind": "execute", "title": title});
+    assert_eq!(answer_in(Access::Auto, command("make")), granted);
+    assert_eq!(answer_in(Access::Auto, command("git push -f")), denied);
+    assert_eq!(answer_in(Access::Auto, edit_of("/etc/hosts")), denied);
+    let outside = json!({"kind": "read", "title": "Allow access to absolute path: /x"});
+    assert_eq!(answer_in(Access::Auto, outside), ("no".to_string(), true));
 }

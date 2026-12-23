@@ -27,6 +27,8 @@ pub fn parse(line: &str) -> Command {
         "/model" => Command::Model(argument),
         "/plan" => Command::Mode("plan"),
         "/default" => Command::Mode("default"),
+        "/auto-edit" => Command::Mode("auto-edit"),
+        "/auto" => Command::Mode("auto"),
         "/verify" => Command::Verify(argument),
         "/usage" => Command::Usage,
         "/diff" => Command::Diff,

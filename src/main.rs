@@ -1,4 +1,4 @@
-use gemini_rs::client::{Client, McpServer};
+use gemini_rs::client::{Access, Client, McpServer};
 use gemini_rs::commands::{self, Command};
 use gemini_rs::parallel::{self, Parallel};
 use gemini_rs::permissions::{self, Permissions};
@@ -6,12 +6,16 @@ use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
 use gemini_rs::rules;
 use gemini_rs::ui::{TerminalUi, sanitize};
 use gemini_rs::{mcp, snapshot, state, subagent, verify};
-use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
+use rustyline::{
+    Cmd, ConditionalEventHandler, DefaultEditor, Event, EventContext, EventHandler, KeyCode,
+    KeyEvent, Modifiers, RepeatCount,
+};
 use std::io::{self, BufRead, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 
 const USAGE: &str = "usage: gemini-rs [options]
   -p, --prompt <text>    run one turn and exit
@@ -36,7 +40,9 @@ const USAGE: &str = "usage: gemini-rs [options]
 
 const HELP: &str = "/help               this help
 /model [id]         show or choose the model
-/plan, /default     read-only planning, or ask before each change
+Shift+Tab           cycle default, auto-edit (edits run unasked) and plan
+/default, /plan     ask before each change, or only plan
+/auto-edit, /auto   run edits unasked, or everything no rule denies
 /verify [command]   set the check run after changes; without one, clear it
 /usage              tokens used
 /diff               what the last turn changed
@@ -466,18 +472,73 @@ fn review(
     Ok(Some(reviewer.ui.take_answer()))
 }
 
+/// Notes that Shift+Tab was pressed and what had been typed by then.
+#[derive(Clone, Default)]
+struct BackTab(Arc<Mutex<Option<(String, usize)>>>);
+
+impl ConditionalEventHandler for BackTab {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, context: &EventContext) -> Option<Cmd> {
+        let (before, after) = context.line().split_at(context.pos());
+        let mut pressed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *pressed = Some((format!("{before}{after}"), before.len()));
+        // The only way out of the line editor that lets the prompt change.
+        Some(Cmd::Interrupt)
+    }
+}
+
+enum Typed {
+    Command(String),
+    /// Shift+Tab: change the permissions, then carry on with the same line.
+    Cycle,
+}
+
+/// A command being typed, which survives a change of permissions.
+#[derive(Default)]
+struct Draft {
+    /// Earlier lines that ended in a backslash.
+    text: String,
+    /// The unfinished line and where the cursor was.
+    line: (String, usize),
+}
+
 /// Reads one command, joining lines that end in a backslash. `None` at the end
 /// of input.
-fn read_command(editor: &mut Option<DefaultEditor>) -> io::Result<Option<String>> {
-    let mut text = String::new();
+fn read_command(
+    editor: &mut Option<DefaultEditor>,
+    back_tab: &BackTab,
+    access: Access,
+    draft: &mut Draft,
+) -> io::Result<Option<Typed>> {
+    let mode = match access {
+        Access::Default => "",
+        access => access.name(),
+    };
     loop {
-        let prompt = if text.is_empty() { "> " } else { ". " };
+        let prompt = if draft.text.is_empty() {
+            format!("{mode}> ")
+        } else {
+            ". ".to_string()
+        };
         let line = match editor {
-            Some(editor) => match editor.readline(prompt) {
-                Ok(line) => line,
+            Some(editor) => match editor.readline_with_initial(&prompt, {
+                let (line, cursor) = &draft.line;
+                (&line[..*cursor], &line[*cursor..])
+            }) {
+                Ok(line) => {
+                    draft.line = Default::default();
+                    line
+                }
                 Err(ReadlineError::Interrupted) => {
+                    let mut pressed = back_tab.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(line) = pressed.take() {
+                        draft.line = line;
+                        // Draw the next prompt over this one.
+                        eprint!("\x1b[1A\r\x1b[J");
+                        return Ok(Some(Typed::Cycle));
+                    }
                     eprintln!("(Ctrl-D or /quit to leave)");
-                    return Ok(Some(String::new()));
+                    *draft = Draft::default();
+                    return Ok(Some(Typed::Command(String::new())));
                 }
                 Err(ReadlineError::Eof) => return Ok(None),
                 Err(e) => return Err(io::Error::other(e)),
@@ -492,15 +553,15 @@ fn read_command(editor: &mut Option<DefaultEditor>) -> io::Result<Option<String>
         };
         match line.strip_suffix('\\') {
             Some(head) => {
-                text.push_str(head);
-                text.push('\n');
+                draft.text.push_str(head);
+                draft.text.push('\n');
             }
             None => {
-                text.push_str(&line);
+                let text = std::mem::take(&mut draft.text) + &line;
                 if let Some(editor) = editor {
                     let _ = editor.add_history_entry(&text);
                 }
-                return Ok(Some(text));
+                return Ok(Some(Typed::Command(text)));
             }
         }
     }
@@ -513,9 +574,7 @@ fn reconnect(options: &Options, client: &mut Session) -> io::Result<()> {
     if let Some(model) = &client.info.chosen_model {
         new.set_model(model)?;
     }
-    if client.info.plan {
-        new.set_mode("plan")?;
-    }
+    new.set_access(client.info.access)?;
     new.info.changes = client.info.changes;
     new.notes = std::mem::take(&mut client.notes);
     new.notes.push(
@@ -533,9 +592,15 @@ fn repl(options: &Options, client: &mut Session) -> io::Result<()> {
         .is_terminal()
         .then(|| DefaultEditor::new().map_err(io::Error::other))
         .transpose()?;
+    let back_tab = BackTab::default();
     if let Some(editor) = &mut editor {
         let _ = editor.load_history(&history);
+        editor.bind_sequence(
+            KeyEvent(KeyCode::BackTab, Modifiers::NONE),
+            EventHandler::Conditional(Box::new(back_tab.clone())),
+        );
     }
+    let mut draft = Draft::default();
     let mut check = options.verify.clone();
     eprintln!("gemini-rs: /help for commands");
     if check.is_none()
@@ -545,9 +610,13 @@ fn repl(options: &Options, client: &mut Session) -> io::Result<()> {
     }
     let mut last: Option<Change> = None;
     let mut findings: Option<String> = None;
-    while let Some(line) = read_command(&mut editor)? {
+    while let Some(typed) = read_command(&mut editor, &back_tab, client.info.access, &mut draft)? {
         INTERRUPTS.store(0, Ordering::SeqCst);
-        let outcome = match commands::parse(&line) {
+        let command = match typed {
+            Typed::Command(line) => commands::parse(&line),
+            Typed::Cycle => Command::Mode(client.info.access.next().name()),
+        };
+        let outcome = match command {
             Command::Empty => Ok(()),
             Command::Quit => break,
             Command::Help => {
@@ -563,7 +632,14 @@ fn repl(options: &Options, client: &mut Session) -> io::Result<()> {
                 Ok(())
             }
             Command::Model(Some(model)) => client.set_model(&model),
-            Command::Mode(mode) => client.set_mode(mode),
+            Command::Mode(mode) => {
+                let access = Access::from_name(mode).expect("commands name real modes");
+                client.set_access(access).inspect(|()| {
+                    if access == Access::Auto {
+                        eprintln!("gemini-rs: auto runs commands without asking; /default to stop");
+                    }
+                })
+            }
             Command::Verify(command) => {
                 check = command;
                 set_check(check.as_deref());

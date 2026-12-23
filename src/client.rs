@@ -21,6 +21,58 @@ const QUIET: Duration = Duration::from_secs(90);
 /// How often the same call may be refused or fail in one turn.
 const REPEATS: u32 = 3;
 
+/// What runs without asking. gemini-cli itself stays in `default` or `plan`, so
+/// that every call still passes the policy here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Access {
+    /// Ask before every change and command.
+    #[default]
+    Default,
+    /// Edits run; commands are asked about.
+    AutoEdit,
+    /// Read only.
+    Plan,
+    /// Whatever no rule denies runs.
+    Auto,
+}
+
+impl Access {
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Default, Self::AutoEdit, Self::Plan, Self::Auto]
+            .into_iter()
+            .find(|a| a.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AutoEdit => "auto-edit",
+            Self::Plan => "plan",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// The next step of Shift+Tab. `auto` is never a step: it has to be typed.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::AutoEdit,
+            Self::AutoEdit => Self::Plan,
+            Self::Plan | Self::Auto => Self::Default,
+        }
+    }
+
+    /// Whether this call runs without asking, if no rule denies it.
+    fn grants(self, request: &ToolRequest) -> bool {
+        match self {
+            // An edit that names no file cannot have been checked.
+            Self::AutoEdit => request.kind == "edit" && !request.paths.is_empty(),
+            // gemini-cli asks this before reading outside the workspace.
+            Self::Auto => !request.title.starts_with("Allow access to absolute path"),
+            Self::Default | Self::Plan => false,
+        }
+    }
+}
+
 /// A stdio MCP server offered to the agent, whose `delegate` tool may run
 /// without asking.
 pub struct McpServer {
@@ -62,6 +114,7 @@ pub struct Info {
     pub chosen_model: Option<String>,
     /// Whether the session only plans.
     pub plan: bool,
+    pub access: Access,
 }
 
 static NEVER_INTERRUPTED: AtomicUsize = AtomicUsize::new(0);
@@ -186,6 +239,15 @@ impl<T: Transport, U: Ui> Client<T, U> {
         Ok(())
     }
 
+    pub fn set_access(&mut self, access: Access) -> io::Result<()> {
+        let plan = access == Access::Plan;
+        if plan != self.info.plan {
+            self.set_mode(if plan { "plan" } else { DEFAULT_MODE })?;
+        }
+        self.info.access = access;
+        Ok(())
+    }
+
     /// Only `default` and `plan` keep the approval policy in the loop.
     pub fn set_mode(&mut self, mode: &str) -> io::Result<()> {
         if !matches!(mode, DEFAULT_MODE | "plan") {
@@ -194,6 +256,11 @@ impl<T: Transport, U: Ui> Client<T, U> {
         let params = json!({"sessionId": self.info.session, "modeId": mode});
         self.request("session/set_mode", params)?;
         self.info.plan = mode == "plan";
+        self.info.access = if self.info.plan {
+            Access::Plan
+        } else {
+            Access::Default
+        };
         Ok(())
     }
 
@@ -442,6 +509,12 @@ impl<T: Transport, U: Ui> Client<T, U> {
                     "allowed by your rule {pattern:?}: {}",
                     request.title
                 ));
+                true
+            }
+            _ if self.info.access.grants(request) => {
+                let mode = self.info.access.name();
+                self.ui
+                    .notice(&format!("approved by {mode} mode: {}", request.title));
                 true
             }
             _ => self.ui.approve(request),

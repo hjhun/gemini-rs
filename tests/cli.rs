@@ -301,3 +301,48 @@ fn a_run_leaves_no_check_file_behind() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn shift_tab_cycles_the_permissions_and_keeps_what_was_typed() {
+    use std::io::Write;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    let dir = empty_dir("shift-tab");
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recording-agent.sh");
+    let line = format!(
+        "{} --agent-path {agent} --cwd {}",
+        env!("CARGO_BIN_EXE_gemini-rs"),
+        dir.display()
+    );
+    let mut child = Command::new("timeout")
+        .args(["20", "script", "-qec", &line, "/dev/null"])
+        .env("TERM", "xterm")
+        .env("XDG_STATE_HOME", &dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let back_tab = "\x1b[Z";
+    let typed = ["hel", back_tab, back_tab, "lo\r", back_tab, "/quit\r"];
+    sleep(Duration::from_millis(1500));
+    for text in typed {
+        let _ = stdin.write_all(text.as_bytes());
+        sleep(Duration::from_millis(500));
+    }
+    let out = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.contains("auto-edit> ") && out.contains("plan> "),
+        "{out:?}"
+    );
+    let log = std::fs::read_to_string(dir.join("requests.log")).unwrap();
+    let sent: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("session/set_mode") || l.contains("session/prompt"))
+        .collect();
+    assert!(sent[0].contains(r#""modeId":"plan""#), "{log}");
+    assert!(sent[1].contains("hello"), "{log}");
+    assert!(sent[2].contains(r#""modeId":"default""#), "{log}");
+}

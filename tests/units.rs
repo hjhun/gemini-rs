@@ -55,6 +55,8 @@ fn parses_commands() {
     assert_eq!(parse("/model pro"), Command::Model(Some("pro".into())));
     assert_eq!(parse("/plan"), Command::Mode("plan"));
     assert_eq!(parse("/default"), Command::Mode("default"));
+    assert_eq!(parse("/auto-edit"), Command::Mode("auto-edit"));
+    assert_eq!(parse("/auto"), Command::Mode("auto"));
     assert_eq!(
         parse("/verify make test"),
         Command::Verify(Some("make test".into()))
