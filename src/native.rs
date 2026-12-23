@@ -1,0 +1,260 @@
+//! gemini-cli's own screen, with gemini-rs's tools behind it. gemini-cli runs in
+//! the foreground; the tools run here and reach it through an extension whose
+//! server is `gemini-rs mcp-proxy`.
+use crate::client::{Client, Transport, Ui};
+use crate::mcp::Endpoint;
+use crate::policy::ToolRequest;
+use crate::process::INTERRUPTS;
+use crate::rules;
+use crate::session::{self, Setup};
+use serde_json::{Value, json};
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+/// The extension, and the MCP server in it. The server is not named like the one
+/// of an ACP session, which may load this extension too.
+const EXTENSION: &str = "gemini-rs";
+const SERVER: &str = "grs";
+/// Tells the server in the extension where this run's tools are. Without it, as
+/// in a gemini started by hand, it offers none.
+pub const SOCKET: &str = "GEMINI_RS_SOCKET";
+
+/// File and command tools of gemini-cli that ours replace. Its screen keeps
+/// what only it can do, such as asking the user a question.
+const REPLACED: &str = r#"[[rule]]
+toolName = ["read_file", "read_many_files", "list_directory", "glob", "grep_search",
+  "replace", "write_file", "run_shell_command", "list_background_processes",
+  "read_background_output", "invoke_agent", "enter_plan_mode", "exit_plan_mode"]
+decision = "deny"
+priority = 999
+"#;
+
+/// What of ours runs unasked. Everything else gemini-cli asks the user about,
+/// as its approval mode says.
+fn allowed() -> String {
+    format!(
+        r#"
+[[rule]]
+mcpName = "{SERVER}"
+toolName = ["read", "list", "search", "find_files", "process_output",
+  "stop_process", "check", "delegate"]
+decision = "allow"
+priority = 100
+
+[[rule]]
+mcpName = "{SERVER}"
+toolName = ["edit", "write"]
+decision = "allow"
+priority = 100
+modes = ["autoEdit"]
+"#
+    )
+}
+
+/// There is no conversation to drive: gemini-cli is on the screen.
+struct NoAgent;
+
+impl Transport for NoAgent {
+    fn send(&mut self, _: &Value) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn recv(&mut self, _: Option<Duration>) -> io::Result<Value> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// gemini-cli owns the terminal and asks the user before a call reaches us. It
+/// does not ask before plain reads, so those must stay inside the workspace.
+pub struct Screen;
+
+impl Ui for Screen {
+    fn agent_text(&mut self, _: &str) {}
+    fn notice(&mut self, _: &str) {}
+    fn approve(&mut self, request: &ToolRequest) -> bool {
+        request.kind != "read"
+    }
+}
+
+/// The tools of one run, as the caller may set them up further.
+pub struct Host(Client<NoAgent, Screen>);
+
+impl Host {
+    pub fn set_check(&mut self, command: Option<String>) {
+        self.0.check = command;
+    }
+    pub fn set_on_edit(&mut self, command: Option<String>) {
+        self.0.on_edit = command;
+    }
+    pub fn set_permissions(&mut self, permissions: crate::permissions::Permissions) {
+        self.0.permissions = permissions;
+    }
+}
+
+fn data_home() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".local/share")
+        })
+}
+
+/// Where gemini-cli records what a linked extension is.
+fn record(home: &Path) -> PathBuf {
+    home.join(".gemini/extensions")
+        .join(EXTENSION)
+        .join(".gemini-extension-install.json")
+}
+
+fn gemini(agent: &str, args: &[&str], directory: &Path) -> io::Result<()> {
+    let out = Command::new(agent)
+        .args(args)
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("{agent}: {e}")))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{agent} {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    )))
+}
+
+/// Registers the extension with gemini-cli unless it already is.
+fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
+    let directory = data_home().join("gemini-rs/extension");
+    std::fs::create_dir_all(&directory)?;
+    let manifest = json!({
+        "name": EXTENSION,
+        "version": env!("CARGO_PKG_VERSION"),
+        "mcpServers": {SERVER: {
+            "command": std::env::current_exe()?,
+            "args": ["mcp-proxy"],
+            "env": {SOCKET: format!("${SOCKET}")},
+        }},
+    });
+    std::fs::write(
+        directory.join("gemini-extension.json"),
+        manifest.to_string(),
+    )?;
+    let installed = std::fs::read_to_string(record(home))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    if let Some(installed) = &installed {
+        if installed["source"].as_str().map(Path::new) == Some(&directory) {
+            return Ok(());
+        }
+        gemini(agent, &["extensions", "uninstall", EXTENSION], &directory)?;
+    }
+    eprintln!(
+        "gemini-rs: registering its tools as a gemini extension (once; undo with \
+         gemini-rs --remove-extension)"
+    );
+    let path = directory.display().to_string();
+    gemini(
+        agent,
+        &["extensions", "link", &path, "--consent"],
+        &directory,
+    )
+}
+
+pub fn remove_extension(agent: &str) -> io::Result<()> {
+    gemini(
+        agent,
+        &["extensions", "uninstall", EXTENSION],
+        Path::new("."),
+    )
+}
+
+/// Runs gemini-cli on the terminal until the user leaves it. `args` are passed
+/// on to it.
+pub fn run(
+    setup: &Setup,
+    workspace: &Path,
+    args: &[String],
+    configure: impl FnOnce(&mut Host),
+) -> io::Result<bool> {
+    let home = rules::home();
+    let mut own_tools = setup.own_tools;
+    let endpoint = match ensure_extension(&setup.agent, &home) {
+        Ok(()) => Some(Endpoint::open()?),
+        Err(error) => {
+            eprintln!("gemini-rs: {error}\ngemini-rs: starting gemini with its own tools only");
+            own_tools = false;
+            None
+        }
+    };
+    let mut host = Host(Client::new(NoAgent, Screen, workspace.to_path_buf()));
+    host.0.interrupts = &INTERRUPTS;
+    host.0.files = own_tools;
+    host.0.hosted = true;
+    if setup.delegate {
+        let helpers = Setup {
+            delegate: false,
+            ..setup.clone()
+        };
+        host.0.delegate = Some(session::delegate(
+            helpers,
+            workspace.to_path_buf(),
+            &INTERRUPTS,
+        ));
+    }
+    configure(&mut host);
+
+    let mut command = Command::new(&setup.agent);
+    command.current_dir(workspace);
+    if let Some(endpoint) = &endpoint {
+        command.env(SOCKET, endpoint.socket());
+        let mut policy = allowed();
+        if own_tools {
+            policy += REPLACED;
+            let prompt = endpoint.directory().join("system.md");
+            std::fs::write(&prompt, rules::system_prompt(workspace, &home, setup.rules))?;
+            command.env("GEMINI_SYSTEM_MD", prompt);
+            let file = endpoint.directory().join("tools.toml");
+            std::fs::write(&file, policy)?;
+            command.arg("--policy").arg(file);
+            // Naming any policy replaces the user's own folder, so name that too.
+            let own = home.join(".gemini/policies");
+            if own.is_dir() {
+                command.arg("--policy").arg(own);
+            }
+        }
+    }
+    host.0.tools = endpoint;
+    command.args(args);
+    if let Some(model) = &setup.model {
+        command.args(["--model", model]);
+    }
+    let parent = std::process::id();
+    // SAFETY: between fork and exec only async signal safe calls are made.
+    unsafe {
+        command.pre_exec(move || {
+            // gemini must not be left on the terminal if gemini-rs is killed.
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            if libc::getppid() as u32 != parent {
+                return Err(io::ErrorKind::Other.into());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", setup.agent)))?;
+    let status = host.0.host(&mut child)?;
+    let listed = host.0.tools.as_ref().is_some_and(|t| t.listed);
+    if own_tools && !listed {
+        eprintln!(
+            "gemini-rs: gemini never loaded its tools (extensions or MCP turned off?); \
+             use gemini-rs --gemini-tools"
+        );
+    }
+    Ok(status.success())
+}

@@ -6,7 +6,7 @@ use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
 use gemini_rs::rules;
 use gemini_rs::session::{self, Setup};
 use gemini_rs::ui::{TerminalUi, sanitize};
-use gemini_rs::{mcp, snapshot, state, verify};
+use gemini_rs::{mcp, native, snapshot, state, verify};
 use rustyline::error::ReadlineError;
 use rustyline::{
     Cmd, ConditionalEventHandler, DefaultEditor, Event, EventContext, EventHandler, KeyCode,
@@ -19,6 +19,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 const USAGE: &str = "usage: gemini-rs [options]
+
+On a terminal this is gemini-cli's own screen, with gemini-rs's tools for files
+and commands. -p, --parallel and --classic use gemini-rs's own line interface.
+
+      --classic          gemini-rs's own line interface, with its / commands
+      --remove-extension unregister the gemini extension gemini-rs added
   -p, --prompt <text>    run one turn and exit
       --cwd <dir>        workspace (default: current directory)
       --agent-path <p>   gemini-cli executable (default: gemini)
@@ -73,6 +79,8 @@ struct Options {
     verbose: bool,
     own_tools: bool,
     on_edit: Option<String>,
+    classic: bool,
+    remove_extension: bool,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
@@ -93,6 +101,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         verbose: false,
         own_tools: true,
         on_edit: None,
+        classic: false,
+        remove_extension: false,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -123,6 +133,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--jobs" => options.jobs = number(value()?)? as usize,
             "--verbose" => options.verbose = true,
             "--gemini-tools" => options.own_tools = false,
+            "--classic" => options.classic = true,
+            "--remove-extension" => options.remove_extension = true,
             "--on-edit" => options.on_edit = Some(value()?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -650,9 +662,38 @@ fn repl(options: &Options, client: &mut Session) -> io::Result<()> {
 }
 
 /// Returns false if the work itself failed.
+/// gemini-cli's own screen with our tools.
+fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
+    let mut args = Vec::new();
+    if let Some(id) = &options.resume {
+        args.extend(["--resume".to_string(), id.clone()]);
+    } else if options.continue_last {
+        args.extend(["--resume".to_string(), "latest".to_string()]);
+    }
+    if options.plan {
+        args.extend(["--approval-mode".to_string(), "plan".to_string()]);
+    }
+    let permissions = permissions(workspace)?;
+    let setup = setup(options, options.model.clone());
+    native::run(&setup, workspace, &args, |host| {
+        host.set_check(options.verify.clone());
+        host.set_on_edit(options.on_edit.clone());
+        host.set_permissions(permissions);
+    })
+}
+
 fn run(options: Options) -> io::Result<bool> {
+    if options.remove_extension {
+        native::remove_extension(&options.agent)?;
+        println!("the gemini-rs extension was removed");
+        return Ok(true);
+    }
     let workspace = options.cwd.canonicalize()?;
     process::catch_interrupts();
+    let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+    if terminal && !options.classic && options.prompt.is_none() && options.parallel.is_none() {
+        return screen(&options, &workspace);
+    }
     if let Some(file) = options.parallel.clone() {
         let file = std::env::current_dir()?.join(file);
         let check = options.verify.as_deref();
@@ -675,8 +716,13 @@ fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     // Started by gemini-cli to reach our tools.
     if args.next_if(|a| a == "mcp-proxy").is_some() {
-        let socket = args.next().unwrap_or_default();
-        return match mcp::proxy(Path::new(&socket)) {
+        // An ACP session names the socket; the extension passes it in the
+        // environment.
+        let socket = args
+            .next()
+            .or_else(|| std::env::var(native::SOCKET).ok())
+            .map(PathBuf::from);
+        return match mcp::proxy(socket.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };

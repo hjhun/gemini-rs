@@ -153,10 +153,12 @@ impl Permissions {
                 let pattern = self.allow.iter().find(|p| matches(p, line))?;
                 (here && single(line)).then(|| Verdict::Allow(pattern.clone()))
             }
-            "edit" | "delete" | "move" | "read" => request.paths.iter().find_map(|path| {
-                let relative = policy::relative(path, workspace)?;
-                self.denied(&relative.to_string_lossy())
-            }),
+            "edit" | "delete" | "move" | "read" | "read_outside" => {
+                request.paths.iter().find_map(|path| {
+                    let relative = policy::relative(path, workspace)?;
+                    self.denied(&relative.to_string_lossy())
+                })
+            }
             _ => None,
         }
     }

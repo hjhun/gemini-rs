@@ -49,7 +49,7 @@ fn run_on_terminal(typed: &[(u64, &str)]) -> String {
 
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-agent.sh");
     let line = format!(
-        "{} --agent-path {agent} -p go",
+        "{} --classic --agent-path {agent} -p go",
         env!("CARGO_BIN_EXE_gemini-rs")
     );
     let mut child = Command::new("script")
@@ -97,7 +97,10 @@ fn ctrl_c_cancels_the_answer_in_an_interactive_session() {
     use std::time::Duration;
 
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/hanging-agent.sh");
-    let line = format!("{} --agent-path {agent}", env!("CARGO_BIN_EXE_gemini-rs"));
+    let line = format!(
+        "{} --classic --agent-path {agent}",
+        env!("CARGO_BIN_EXE_gemini-rs")
+    );
     let mut child = Command::new("timeout")
         .args(["20", "script", "-qec", &line, "/dev/null"])
         .env("TERM", "xterm")
@@ -125,7 +128,7 @@ fn answering_a_approves_the_same_command_for_the_rest_of_the_run() {
 
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/repeating-agent.sh");
     let line = format!(
-        "{} --agent-path {agent} -p go",
+        "{} --classic --agent-path {agent} -p go",
         env!("CARGO_BIN_EXE_gemini-rs")
     );
     let mut child = Command::new("timeout")
@@ -172,7 +175,7 @@ fn an_agent_that_dies_is_restarted_on_the_same_session() {
     std::fs::create_dir_all(&workspace).unwrap();
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recording-agent.sh");
     let line = format!(
-        "{} --agent-path {agent} --cwd {workspace}",
+        "{} --classic --agent-path {agent} --cwd {workspace}",
         env!("CARGO_BIN_EXE_gemini-rs")
     );
     let mut child = Command::new("timeout")
@@ -312,6 +315,32 @@ fn a_long_runtime_directory_does_not_stop_the_start() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn images_and_pdfs_reach_the_model_as_data() {
+    for (name, file, expected) in [
+        ("image", "a.PNG", r#""type":"image""#),
+        ("pdf", "a.pdf", r#""mimeType":"application/pdf""#),
+    ] {
+        let dir = calling(name, "read", &format!(r#"{{"path":"{file}"}}"#));
+        std::fs::write(dir.join(file), b"\x89PNG\r\n\x1a\n\0\xff").unwrap();
+        let out = with_tools(&dir, &[]).output().unwrap();
+        let reply = std::fs::read_to_string(dir.join("reply.json")).unwrap();
+        assert!(reply.contains(expected), "{reply} {out:?}");
+        assert!(reply.contains("iVBORw0KGgoA/w=="), "{reply}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_system_prompt_leaves_room_for_gemini_to_list_the_skills() {
+    let dir = calling("skills", "read", r#"{"path":"call.json"}"#);
+    let out = with_tools(&dir, &[]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let prompt = std::fs::read_to_string(dir.join("system.md")).unwrap();
+    assert!(prompt.contains("${AgentSkills}"), "{prompt}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn gemini_tools_keeps_the_built_in_ones() {
     let dir = calling("gemini-tools", "read", r#"{"path":"x"}"#);
     let out = with_tools(&dir, &["--gemini-tools"]).output().unwrap();
@@ -353,7 +382,7 @@ fn shift_tab_cycles_the_permissions_and_keeps_what_was_typed() {
     let dir = empty_dir("shift-tab");
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recording-agent.sh");
     let line = format!(
-        "{} --agent-path {agent} --cwd {}",
+        "{} --classic --agent-path {agent} --cwd {}",
         env!("CARGO_BIN_EXE_gemini-rs"),
         dir.display()
     );

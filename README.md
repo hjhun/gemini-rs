@@ -8,22 +8,54 @@
 처리합니다. gemini-cli의 내장 파일·명령 도구와 시스템 프롬프트는 세션마다 끄고
 바꿔 끼웁니다(사용자의 gemini 설정 파일은 바꾸지 않습니다).
 
+## 화면
+
+터미널에서 `gemini-rs`를 실행하면 **gemini-cli의 화면이 그대로** 뜨고, 파일과 명령
+작업만 gemini-rs의 도구가 처리합니다. 입력창, 상태줄, `/` 명령, `@파일`, Shift+Tab
+승인 모드는 모두 gemini-cli의 것입니다.
+
+- 처음 한 번 `gemini extensions link`로 gemini-rs를 extension으로 등록합니다
+  (`~/.gemini/extensions/gemini-rs`). 일반 `gemini`에서는 도구를 내놓지 않습니다.
+  `gemini-rs --remove-extension`으로 지웁니다.
+- 승인은 gemini-cli가 묻습니다. **수정 승인 창에는 색상 diff가 없고** 도구 이름과
+  바꿀 문자열만 보입니다(Ctrl-O로 펼침). auto-edit 모드에서는 `edit`, `write`를
+  묻지 않고, plan 모드에서는 변경이 막힙니다.
+- 승인 창에서 "Allow tool for this session"을 `run_command`에 고르면 이후의
+  **모든 명령**을 묻지 않습니다.
+- 작업 디렉터리 밖과 `.env` 같은 보호 파일은 `read_outside`로만 읽으며 승인을
+  묻습니다. 내장 차단 규칙과 `permissions.json`의 `deny`는 도구 안에서 적용합니다.
+  `allow` 규칙은 이 화면에는 적용되지 않습니다.
+- **Esc는 실행 중인 명령을 멈추지 못합니다.** gemini-cli가 도구에 취소를 알리지
+  않아, 명령은 끝나거나 시간 제한까지 계속 돌고 다음 도구 호출은 그때까지
+  기다립니다. 오래 걸리는 명령은 `background`로 실행하게 하십시오.
+- `-c`, `--resume`, `--model`, `--plan`, `--verify`(`check` 도구), `--on-edit`는 이 화면에도
+  적용됩니다. 턴 뒤 자동 검증, `/undo`, `/review`, `/parallel`은 `--classic`에만
+  있습니다.
+
+`--classic`은 gemini-rs 자체의 줄 단위 화면입니다. `-p`와 `--parallel`도 이 방식으로
+동작합니다. 아래의 "승인 정책"부터 "검증"까지는 이 방식의 설명입니다.
+
 ## 도구
 
 | 도구 | 하는 일 | 승인 |
 |---|---|---|
 | `read`, `list`, `search`, `find_files` | 줄 번호가 있는 읽기, 정규식·glob 검색(`.gitignore` 반영) | 작업 디렉터리 안은 없음. 밖이나 `.env` 등은 질문 |
-| `edit`, `write` | 정확한 문자열 치환, 파일 생성 | diff를 보고 승인 |
-| `run_command` | 셸 명령. 기본 120초, 최대 600초 | 승인 |
+| `edit`, `write` | 정확한 문자열 치환, 파일 생성. CRLF 줄 끝은 유지 | diff를 보고 승인 |
+| `run_command` | 셸 명령. 기본 120초, 최대 600초. `background`면 기다리지 않음 | 승인 |
+| `process_output`, `stop_process` | 백그라운드 명령의 새 출력 확인, 중지 | 없음 |
 | `check` | `--verify` 명령 | 없음 |
 | `delegate` | 읽기 전용 서브에이전트 최대 4개 | 없음 |
 
+- `read`는 PNG, JPEG, GIF, WebP 이미지와 PDF도 모델에게 보여 줍니다(10MB 이하).
+- 백그라운드 명령은 한 세션에 8개까지이고, 세션이 끝나면 함께 종료합니다.
 - 결과는 약 3만 자에서 자릅니다. 긴 파일은 `offset`/`limit`으로 이어 읽고, 긴 명령
   출력은 끝부분을 남깁니다.
 - `--on-edit <cmd>`를 주면 수정할 때마다 실행하고(60초 제한), 실패하면 출력을 그
   수정 결과에 붙여 모델이 바로 보게 합니다. 승인 없이 실행합니다.
 - 검색은 `.env`, `.ssh` 같은 보호 파일과 `deny` 규칙의 파일을 건너뜁니다.
 - 웹 검색, 웹 읽기, todo, skill, 사용자의 MCP 서버는 gemini-cli 것을 그대로 씁니다.
+  skill을 켤 때는 승인을 묻고, skill 폴더의 파일을 읽을 때도 작업 디렉터리 밖이라
+  묻습니다.
 - 신뢰하지 않은 폴더이거나 관리자가 MCP를 꺼서 도구를 읽지 않으면, 알린 뒤
   gemini-cli의 내장 도구로 동작합니다. `--gemini-tools`로 처음부터 그렇게 할 수
   있습니다.
@@ -92,6 +124,8 @@ cargo install --path . --locked
 | `--verify <cmd>`, `--retries <n>` | 변경 후 통과해야 하는 명령과 수정 요청 횟수 |
 | `--no-rules` | gemini-rs의 작업 규칙과 `AGENTS.md`를 붙이지 않음 |
 | `--install-rules`, `--remove-rules` | 작업 규칙을 `~/.gemini/GEMINI.md`에 넣거나 뺌 |
+| `--classic` | gemini-rs 자체의 줄 단위 화면 |
+| `--remove-extension` | 등록한 gemini extension 제거 |
 | `--gemini-tools` | gemini-cli의 도구와 시스템 프롬프트를 그대로 사용 |
 | `--on-edit <cmd>` | 수정할 때마다 실행하고 실패를 모델에게 전달 |
 | `--no-subagents` | 모델에게 `delegate` 도구를 주지 않음 |

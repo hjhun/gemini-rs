@@ -1,0 +1,38 @@
+#!/bin/sh
+# A stand-in for the interactive gemini: it links extensions, and when it runs it
+# starts the extension's server as gemini would and makes the calls in calls.jsonl.
+if [ "$1" = extensions ]; then
+    case $2 in
+    link)
+        mkdir -p "$HOME/.gemini/extensions/gemini-rs"
+        printf '{"source":"%s","type":"link"}' "$3" >"$HOME/.gemini/extensions/gemini-rs/.gemini-extension-install.json"
+        echo linked >>"$HOME/links"
+        ;;
+    uninstall) rm -rf "$HOME/.gemini/extensions/gemini-rs" ;;
+    esac
+    exit 0
+fi
+printf '%s\n' "$@" >args
+cat "${GEMINI_SYSTEM_MD:-/dev/null}" >system.md
+printf '%s' "$GEMINI_RS_SOCKET" >socket
+previous=
+for arg in "$@"; do
+    [ "$previous" = --policy ] && [ -f "$arg" ] && cat "$arg" >policy.toml
+    previous=$arg
+done
+source=$(sed 's/.*"source":"\([^"]*\)".*/\1/' "$HOME/.gemini/extensions/gemini-rs/.gemini-extension-install.json")
+command=$(sed 's/.*"command":"\([^"]*\)".*/\1/' "$source/gemini-extension.json")
+rm -f to from && mkfifo to from
+"$command" mcp-proxy <to >from &
+exec 3>to 4<from
+ask() {
+    printf '%s\n' "$1" >&3
+    read -r answer <&4
+    printf '%s\n' "$answer"
+}
+: >replies.jsonl
+ask '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' >/dev/null
+ask '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >>replies.jsonl
+while read -r call; do
+    ask "$call" >>replies.jsonl
+done <calls.jsonl

@@ -43,6 +43,76 @@ pub enum Job {
         directory: PathBuf,
         timeout: Duration,
     },
+    /// A command that is not waited for.
+    Start {
+        command: String,
+        directory: PathBuf,
+    },
+    /// An image or PDF, shown to the model as it is.
+    Attach {
+        path: PathBuf,
+        mime: &'static str,
+    },
+}
+
+/// The kinds of binary file the model can look at.
+fn media(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => return None,
+    })
+}
+
+fn crlf(text: &str) -> bool {
+    text.contains("\r\n") && text.matches('\n').count() == text.matches("\r\n").count()
+}
+
+/// The model sees lines without their `\r`, so what it writes into a file with
+/// CRLF line ends gets them back.
+fn like(old: &str, new: String) -> String {
+    if crlf(old) {
+        new.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        new
+    }
+}
+
+/// The content block that carries an image or PDF to the model.
+pub fn attachment(path: &Path, mime: &str) -> Result<Value, String> {
+    let size = fs::metadata(path).map_err(|e| e.to_string())?;
+    if !size.is_file() || size.len() > LARGEST {
+        return Err("not a regular file, or too large".into());
+    }
+    let data = base64(&fs::read(path).map_err(|e| e.to_string())?);
+    Ok(if mime == "application/pdf" {
+        let uri = format!("file://{}", path.display());
+        json!({"type": "resource", "resource": {"uri": uri, "mimeType": mime, "blob": data}})
+    } else {
+        json!({"type": "image", "mimeType": mime, "data": data})
+    })
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = (0..3).fold(0u32, |all, i| {
+            all << 8 | u32::from(chunk.get(i).copied().unwrap_or(0))
+        });
+        for i in 0..4 {
+            out.push(if i <= chunk.len() {
+                SET[(group >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
 }
 
 /// What a call would do, described for the policy and the user.
@@ -101,15 +171,27 @@ fn write_call(shown: &str, path: PathBuf, old: String, new: String) -> Call {
 pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, String> {
     let shown = args["path"].as_str().unwrap_or(".").to_string();
     let path = workspace.join(&shown);
+    let kind = if name == "read_outside" {
+        "read_outside"
+    } else {
+        "read"
+    };
     let read = |title: &str, job| {
         Ok(Call {
-            request: request("read", format!("{title} {shown}"), &path),
+            request: request(kind, format!("{title} {shown}"), &path),
             job,
         })
     };
     match name {
-        "read" => {
+        "read" | "read_outside" => {
             text(args, "path")?;
+            if let Some(mime) = media(&path) {
+                let job = Job::Attach {
+                    path: path.clone(),
+                    mime,
+                };
+                return read("read", job);
+            }
             let job = Job::Read {
                 path: path.clone(),
                 offset: number(args, "offset", 1).max(1) as usize,
@@ -142,12 +224,14 @@ pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, Strin
             } else {
                 String::new()
             };
+            let content = like(&old, content);
             Ok(write_call(&shown, path, old, content))
         }
         "edit" => {
             text(args, "path")?;
             let (from, to) = (text(args, "old_string")?, text(args, "new_string")?);
             let old = current(&path)?;
+            let (from, to) = (like(&old, from), like(&old, to));
             let found = if from.is_empty() {
                 0
             } else {
@@ -173,7 +257,11 @@ pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, Strin
                 return Err(format!("no such directory: {}", directory.display()));
             }
             let seconds = number(args, "timeout_seconds", TIMEOUT).clamp(1, LONGEST);
-            let detail = inside.map_or(String::new(), |d| format!("[in {d}]"));
+            let background = args["background"].as_bool().unwrap_or(false);
+            let mut detail = inside.map_or(String::new(), |d| format!("[in {d}]"));
+            if background {
+                detail += " (keeps running in the background)";
+            }
             Ok(Call {
                 request: ToolRequest {
                     kind: "execute".into(),
@@ -181,10 +269,14 @@ pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, Strin
                     detail,
                     ..ToolRequest::default()
                 },
-                job: Job::Run {
-                    command,
-                    directory,
-                    timeout: Duration::from_secs(seconds),
+                job: if background {
+                    Job::Start { command, directory }
+                } else {
+                    Job::Run {
+                        command,
+                        directory,
+                        timeout: Duration::from_secs(seconds),
+                    }
                 },
             })
         }
@@ -377,6 +469,8 @@ pub fn run(
             directory,
             timeout,
         } => run_command(&command, &directory, timeout, interrupts),
+        // These need the session, which keeps what they make.
+        Job::Start { .. } | Job::Attach { .. } => Err("not run here".into()),
     }
 }
 
@@ -390,7 +484,7 @@ fn tool(name: &str, description: &str, required: &[&str], properties: Value) -> 
 
 /// The tools offered to the model. `files` adds gemini-rs's own file and
 /// command tools, `delegate` the subagents.
-pub fn definitions(files: bool, delegate: bool) -> Vec<Value> {
+pub fn definitions(files: bool, delegate: bool, hosted: bool) -> Vec<Value> {
     let path = json!({"type": "string", "description": "Relative to the workspace"});
     let word = json!({"type": "string"});
     let count = json!({"type": "integer"});
@@ -399,8 +493,9 @@ pub fn definitions(files: bool, delegate: bool) -> Vec<Value> {
         tools.extend([
             tool(
                 "read",
-                "Read a text file with line numbers. Long files come in parts: pass \
-                 offset (first line) and limit (number of lines) for the rest.",
+                "Read a text file with line numbers, or look at an image or PDF. Long \
+                 files come in parts: pass offset (first line) and limit (number \
+                 of lines) for the rest.",
                 &["path"],
                 json!({"path": path, "offset": count, "limit": count}),
             ),
@@ -440,11 +535,35 @@ pub fn definitions(files: bool, delegate: bool) -> Vec<Value> {
             tool(
                 "run_command",
                 "Run a shell command and get its exit status and output. It cannot \
-                 be interactive. The default time limit is 120 seconds.",
+                 be interactive. The default time limit is 120 seconds. For a server \
+                 or other command that does not end, set background.",
                 &["command"],
-                json!({"command": word, "directory": path, "timeout_seconds": count}),
+                json!({"command": word, "directory": path, "timeout_seconds": count,
+                       "background": {"type": "boolean"}}),
+            ),
+            tool(
+                "process_output",
+                "Whether a background command still runs, and what it wrote since \
+                 you last asked.",
+                &["id"],
+                json!({"id": count}),
+            ),
+            tool(
+                "stop_process",
+                "Stop a background command.",
+                &["id"],
+                json!({"id": count}),
             ),
         ]);
+    }
+    if files && hosted {
+        tools.push(tool(
+            "read_outside",
+            "Read a file outside the workspace, or a protected one such as .env. \
+             The user is asked first.",
+            &["path"],
+            json!({"path": word, "offset": count, "limit": count}),
+        ));
     }
     tools.push(tool(
         "check",

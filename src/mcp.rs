@@ -147,9 +147,21 @@ pub fn answer(
     Some(reply)
 }
 
-/// The `mcp-proxy` command: stdio to the socket and back.
-pub fn proxy(socket: &Path) -> io::Result<()> {
-    let stream = UnixStream::connect(socket)?;
+/// The `mcp-proxy` command: stdio to the socket and back. With no socket to
+/// reach, a server with no tools: a gemini started without gemini-rs.
+pub fn proxy(socket: Option<&Path>) -> io::Result<()> {
+    let Some(stream) = socket.and_then(|s| UnixStream::connect(s).ok()) else {
+        let mut stdout = io::stdout().lock();
+        for line in io::stdin().lock().lines() {
+            let message = serde_json::from_str(&line?).unwrap_or(Value::Null);
+            let none = |name: &str, _: &Value| (format!("unknown tool: {name}"), true);
+            if let Some(reply) = answer(&message, &[], none) {
+                writeln!(stdout, "{reply}")?;
+                stdout.flush()?;
+            }
+        }
+        return Ok(());
+    };
     let mut to_socket = stream.try_clone()?;
     thread::spawn(move || {
         let _ = io::copy(&mut io::stdin().lock(), &mut to_socket);

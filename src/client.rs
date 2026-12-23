@@ -1,10 +1,13 @@
+use crate::background::Background;
 use crate::mcp::{self, Delegate, Endpoint, MAX_TASKS, SERVER};
 use crate::permissions::{Permissions, Verdict};
 use crate::policy::{Decision, FileDiff, ToolRequest, evaluate, is_protected, relative};
+use crate::tools::Job;
 use crate::{tools, verify};
 use serde_json::{Value, json};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -136,6 +139,11 @@ pub struct Client<T, U> {
     /// Run after each edit; its failure is returned with the edit.
     pub on_edit: Option<String>,
     pub delegate: Option<Box<Delegate>>,
+    /// Behind gemini-cli's own screen, which does the asking.
+    pub hosted: bool,
+    background: Background,
+    /// An image or PDF that goes along with the current tool result.
+    attachment: Option<Value>,
     pub permissions: Permissions,
     /// Silence during a turn that is worth telling the user about.
     pub quiet: Duration,
@@ -161,6 +169,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
             check: None,
             on_edit: None,
             delegate: None,
+            hosted: false,
+            background: Background::default(),
+            attachment: None,
             permissions: Permissions::default(),
             quiet: QUIET,
             stuck: (String::new(), 0),
@@ -185,7 +196,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
     /// Answers whatever gemini-cli has asked of our tools.
     fn serve_tools(&mut self) {
         while let Some(request) = self.tools.as_mut().and_then(Endpoint::next_request) {
-            let offered = tools::definitions(self.files, self.delegate.is_some());
+            let offered = tools::definitions(self.files, self.delegate.is_some(), self.hosted);
             if request.message["method"] == "tools/list"
                 && let Some(endpoint) = &mut self.tools
             {
@@ -200,9 +211,25 @@ impl<T: Transport, U: Ui> Client<T, U> {
                     (format!("unknown tool: {name}"), true)
                 }
             });
-            if let Some(reply) = reply {
+            if let Some(mut reply) = reply {
+                if let Some(block) = self.attachment.take()
+                    && let Some(content) = reply["result"]["content"].as_array_mut()
+                {
+                    content.push(block);
+                }
                 request.reply(&reply);
             }
+        }
+    }
+
+    /// Serves the tools until `child`, the gemini on the screen, ends.
+    pub fn host(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
+        loop {
+            self.serve_tools();
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -212,6 +239,15 @@ impl<T: Transport, U: Ui> Client<T, U> {
         let result = match name {
             "check" => self.run_check(),
             "delegate" => self.run_delegate(args),
+            // Only about what the user already approved.
+            "process_output" => {
+                let id = args["id"].as_u64().unwrap_or_default();
+                self.background.output(id).map_err(|e| e.to_string())
+            }
+            "stop_process" => {
+                let id = args["id"].as_u64().unwrap_or_default();
+                self.background.stop(id).map_err(|e| e.to_string())
+            }
             _ => self.run_tool(name, args),
         };
         match result {
@@ -274,11 +310,31 @@ impl<T: Transport, U: Ui> Client<T, U> {
             Err(Some(reason)) => {
                 return Err(format!("refused by policy ({reason}), not by the user"));
             }
+            Err(None) if self.hosted && request.kind == "read" => {
+                return Err(
+                    "outside the workspace or protected, so it needs the user's \
+                     approval: use read_outside for a single file"
+                        .into(),
+                );
+            }
             Err(None) => return Err("the user refused this call".into()),
         }
         let permissions = &self.permissions;
         let hidden = |path: &Path| is_protected(path) || permissions.hides(path);
-        let mut result = tools::run(call.job, &self.workspace, &hidden, self.interrupts)?;
+        let mut result = match call.job {
+            Job::Start { command, directory } => {
+                let id = self
+                    .background
+                    .start(&command, &directory, tools::LIMIT)
+                    .map_err(|e| e.to_string())?;
+                format!("started in the background with id {id}")
+            }
+            Job::Attach { path, mime } => {
+                self.attachment = Some(tools::attachment(&path, mime)?);
+                format!("the {mime} file is attached")
+            }
+            job => tools::run(job, &self.workspace, &hidden, self.interrupts)?,
+        };
         if request.kind == "edit"
             && let Some(command) = &self.on_edit
         {

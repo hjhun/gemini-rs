@@ -272,9 +272,93 @@ fn long_results_are_cut_and_say_so() {
 #[test]
 fn no_tool_of_ours_shares_a_name_with_one_that_is_denied() {
     // gemini-cli's policy matches MCP tools by their short name too.
-    for tool in tools::definitions(true, true) {
+    for tool in tools::definitions(true, true, true) {
         let name = tool["name"].as_str().unwrap();
         let denied = session::REPLACED.contains(&format!("\"{name}\""));
         assert!(!denied, "{name} would be removed from the model");
     }
+}
+#[test]
+fn a_file_with_crlf_line_ends_can_be_edited_and_keeps_them() {
+    let ws = dir("crlf");
+    let mut c = session(&ws, true);
+    let file = ws.join("w.txt");
+    fs::write(&file, "one\r\ntwo\r\nthree\r\n").unwrap();
+    let edit = json!({"path": "w.txt", "old_string": "one\ntwo", "new_string": "1\n2\nand"});
+    call(&mut c, "edit", edit).unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "1\r\n2\r\nand\r\nthree\r\n"
+    );
+    call(
+        &mut c,
+        "write",
+        json!({"path": "w.txt", "content": "a\nb\n"}),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "a\r\nb\r\n");
+}
+
+/// Reads a background command's output until it says `wanted`.
+fn output_with(c: &mut Session, id: u64, wanted: &str) -> String {
+    let mut seen = String::new();
+    for _ in 0..200 {
+        seen += &call(c, "process_output", json!({"id": id})).unwrap();
+        if seen.contains(wanted) {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("never saw {wanted:?}: {seen}");
+}
+
+fn alive(pid_file: &Path) -> bool {
+    let pid = fs::read_to_string(pid_file).unwrap();
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid.trim()));
+    // A zombie is dead too.
+    stat.is_ok_and(|s| !s.contains(") Z "))
+}
+
+fn gone(pid_file: &Path) -> bool {
+    (0..200).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        !alive(pid_file)
+    })
+}
+
+fn background(c: &mut Session, command: &str) -> String {
+    let args = json!({"command": command, "background": true});
+    call(c, "run_command", args).unwrap()
+}
+
+#[test]
+fn a_background_command_keeps_running_and_its_output_can_be_read() {
+    let ws = dir("background");
+    let mut c = session(&ws, true);
+    let started = background(&mut c, "echo $$ >pid; echo ready; sleep 30");
+    assert!(started.contains("id 1"), "{started}");
+    let seen = output_with(&mut c, 1, "ready");
+    assert!(seen.contains("running"), "{seen}");
+    let again = call(&mut c, "process_output", json!({"id": 1})).unwrap();
+    assert!(!again.contains("ready"), "only what is new: {again}");
+    assert!(alive(&ws.join("pid")));
+    call(&mut c, "stop_process", json!({"id": 1})).unwrap();
+    assert!(gone(&ws.join("pid")));
+    assert!(call(&mut c, "process_output", json!({"id": 7})).is_err());
+    background(&mut c, "exit 3");
+    output_with(&mut c, 2, "exit status 3");
+}
+
+#[test]
+fn a_background_command_needs_approval_and_ends_with_the_session() {
+    let ws = dir("background-end");
+    let mut c = session(&ws, false);
+    let args = json!({"command": "touch made", "background": true});
+    assert!(call(&mut c, "run_command", args).is_err());
+    assert!(!ws.join("made").exists());
+    c.ui.yes = true;
+    background(&mut c, "echo $$ >pid; echo up; sleep 30");
+    output_with(&mut c, 1, "up");
+    drop(c);
+    assert!(gone(&ws.join("pid")));
 }

@@ -33,7 +33,11 @@ pub struct Setup {
 
 pub type Session<U> = Client<AgentProcess, U>;
 
-fn delegate(setup: Setup, workspace: PathBuf, interrupts: &'static AtomicUsize) -> Box<Delegate> {
+pub(crate) fn delegate(
+    setup: Setup,
+    workspace: PathBuf,
+    interrupts: &'static AtomicUsize,
+) -> Box<Delegate> {
     Box::new(move |tasks| {
         std::thread::scope(|scope| {
             let running: Vec<_> = tasks

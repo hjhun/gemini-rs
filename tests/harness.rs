@@ -52,7 +52,7 @@ fn a_half_removed_block_is_left_for_the_user() {
 }
 
 fn answer(request: Value) -> Option<Value> {
-    let tools = tools::definitions(false, true);
+    let tools = tools::definitions(false, true, false);
     mcp::answer(&request, &tools, |name, args| {
         (format!("{name} {args}"), false)
     })
