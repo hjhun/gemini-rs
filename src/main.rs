@@ -5,6 +5,7 @@ use gemini_rs::permissions::{self, Permissions};
 use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
 use gemini_rs::rules;
 use gemini_rs::session::{self, Setup};
+use gemini_rs::turns::Journal;
 use gemini_rs::ui::{TerminalUi, sanitize};
 use gemini_rs::{doctor, mcp, native, snapshot, state, verify};
 use rustyline::error::ReadlineError;
@@ -25,6 +26,8 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
 
   doctor                 check that this gemini-cli still works with gemini-rs
                          (no sign-in or network; takes --agent-path)
+  diff, undo             show or revert what the last turn on the screen changed
+                         (in gemini, type !gemini-rs undo; takes --cwd)
       --classic          gemini-rs's own line interface, with its / commands
       --remove-extension unregister the gemini extension gemini-rs added
   -p, --prompt <text>    run one turn and exit
@@ -34,6 +37,7 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
       --resume <id>      resume a session
       --model <id>       choose a model
       --plan             start in read-only plan mode
+  -y, --yolo             run every call without asking; deny rules still hold
       --verify <cmd>     after a turn that changes something, this must pass
       --retries <n>      fixes to ask for when it fails (default: 3)
       --no-rules         do not add gemini-rs's working rules
@@ -72,6 +76,8 @@ struct Options {
     continue_last: bool,
     model: Option<String>,
     plan: bool,
+    /// Run without asking; the deny rules still hold.
+    yolo: bool,
     verify: Option<String>,
     retries: u32,
     rules: bool,
@@ -96,6 +102,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         continue_last: false,
         model: None,
         plan: false,
+        yolo: false,
         verify: None,
         retries: 3,
         rules: true,
@@ -120,6 +127,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--resume" => options.resume = Some(value()?),
             "--model" => options.model = Some(value()?),
             "--plan" => options.plan = true,
+            "-y" | "--yolo" => options.yolo = true,
             "--verify" => options.verify = Some(value()?),
             "--retries" => options.retries = number(value()?)?,
             "--no-rules" => options.rules = false,
@@ -152,6 +160,13 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             }
             _ => return Err(format!("unknown argument: {arg}")),
         }
+    }
+    if options.yolo && options.plan {
+        return Err("-y cannot be combined with --plan".into());
+    }
+    // Its tasks ask nobody, and do not take over the modes that run unasked.
+    if options.yolo && options.parallel.is_some() {
+        return Err("-y cannot be combined with --parallel".into());
     }
     Ok(Some(options))
 }
@@ -679,6 +694,9 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
     if options.plan {
         args.extend(["--approval-mode".to_string(), "plan".to_string()]);
     }
+    if options.yolo && options.headless_screen.is_none() {
+        args.extend(["--approval-mode", "yolo"].map(String::from));
+    }
     if let Some(prompt) = &options.headless_screen {
         // Everything allowed, so that every tool is declared to the model.
         args.extend(["-p", prompt, "--approval-mode", "yolo"].map(String::from));
@@ -688,6 +706,7 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
     native::run(&setup, workspace, &args, |host| {
         host.set_check(options.verify.clone());
         host.set_on_edit(options.on_edit.clone());
+        host.set_verify(options.verify.clone(), options.retries);
         host.set_permissions(permissions);
     })
 }
@@ -713,6 +732,10 @@ fn run(options: Options) -> io::Result<bool> {
         return parallel(&options, &workspace, &file, check, model, options.plan);
     }
     let mut client = connect(&options, &workspace, None)?;
+    if options.yolo {
+        client.set_access(Access::Auto)?;
+        eprintln!("gemini-rs: {}", Access::Auto.name());
+    }
     if let Some(prompt) = &options.prompt {
         return turn(
             &mut client,
@@ -722,6 +745,47 @@ fn run(options: Options) -> io::Result<bool> {
         );
     }
     repl(&options, &mut client).map(|()| true)
+}
+
+/// `diff` and `undo`: the last turn on gemini-cli's screen that changed files.
+fn last_turn(command: &str, args: impl Iterator<Item = String>) -> ExitCode {
+    let workspace = match parse(args) {
+        Ok(Some(options)) => options.cwd,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let undo = command == "undo";
+    let result = workspace.canonicalize().and_then(|workspace| {
+        let dir = state::dir();
+        let journal = Journal {
+            dir: &dir,
+            workspace: &workspace,
+        };
+        let Some(change) = journal.last() else {
+            eprintln!("gemini-rs: nothing to {command} here (needs a git workspace)");
+            return Ok(false);
+        };
+        if undo {
+            let files = snapshot::restore(&workspace, &change.before, &change.after)?.join(", ");
+            println!("restored: {}", sanitize(&files));
+            journal.undone(&format!("The user reverted your last changes to: {files}"))?;
+        } else {
+            let diff = snapshot::diff(&workspace, &change.before, &change.after)?;
+            print!("{}", sanitize(&diff));
+        }
+        Ok(true)
+    });
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("gemini-rs: {}", sanitize(&error.to_string()));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn doctor(args: impl Iterator<Item = String>) -> ExitCode {
@@ -761,6 +825,14 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
+    }
+    // Run by gemini-cli around each turn.
+    if args.next_if(|a| a == "hook").is_some() {
+        native::hook();
+        return ExitCode::SUCCESS;
+    }
+    if let Some(command) = args.next_if(|a| a == "undo" || a == "diff") {
+        return last_turn(&command, args);
     }
     if args.next_if(|a| a == "doctor").is_some() {
         return doctor(args);

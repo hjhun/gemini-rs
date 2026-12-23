@@ -36,7 +36,7 @@ fn reports_a_missing_agent() {
 
 #[test]
 fn rejects_unknown_arguments() {
-    let out = run(&["--yolo"]);
+    let out = run(&["--no-such-option"]);
     assert_eq!(out.status.code(), Some(2));
 }
 
@@ -416,4 +416,37 @@ fn shift_tab_cycles_the_permissions_and_keeps_what_was_typed() {
     assert!(sent[0].contains(r#""modeId":"plan""#), "{log}");
     assert!(sent[1].contains("hello"), "{log}");
     assert!(sent[2].contains(r#""modeId":"default""#), "{log}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn yolo_runs_without_asking_but_not_past_the_rules() {
+    for (option, command, ran) in [
+        ("--no-subagents", "touch made", false),
+        ("-y", "touch made", true),
+        ("--yolo", "touch made", true),
+        ("-y", "touch made && git push --force", false),
+    ] {
+        let name = format!("yolo{option}{}", command.len());
+        let arguments = format!(r#"{{"command":"{command}"}}"#);
+        let dir = calling(&name, "run_command", &arguments);
+        let out = with_tools(&dir, &[option]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(dir.join("made").exists(), ran, "{option} {command} {out:?}");
+    }
+}
+
+#[test]
+fn yolo_refuses_what_it_cannot_cover() {
+    for other in ["--plan", "--parallel=x"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gemini-rs"));
+        command.args(["-y", other.split('=').next().unwrap()]);
+        if let Some((_, value)) = other.split_once('=') {
+            command.arg(value);
+        }
+        let out = command.stdin(Stdio::null()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("-y cannot"), "{error}");
+    }
 }

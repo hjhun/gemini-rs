@@ -2,7 +2,9 @@ use crate::background::Background;
 use crate::mcp::{self, Delegate, Endpoint, MAX_TASKS, SERVER};
 use crate::permissions::{Permissions, Verdict};
 use crate::policy::{Decision, FileDiff, ToolRequest, evaluate, is_protected, relative};
+use crate::snapshot::{self, Snapshot};
 use crate::tools::Job;
+use crate::turns::{self, Change, Journal};
 use crate::{tools, verify};
 use serde_json::{Value, json};
 use std::io;
@@ -27,6 +29,31 @@ const DIAGNOSE_TIME: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(90);
 /// How often the same call may be refused or fail in one turn.
 const REPEATS: u32 = 3;
+
+/// How our request for a fix after a turn begins.
+const CHECK_FAILED: &str = "The check run after your changes failed.";
+
+/// The turn on gemini-cli's screen, as its hooks tell of it.
+#[derive(Default)]
+pub struct Turn {
+    /// Where to keep what a turn changed, for undoing it later.
+    pub journal: Option<PathBuf>,
+    /// The check a turn that changed something must pass, and the fixes to ask
+    /// for when it does not.
+    pub verify: Option<(String, u32)>,
+    /// Set when files can change by other hands than our tools'.
+    pub any_change: bool,
+    /// gemini-cli's record of the conversation.
+    transcript: Option<PathBuf>,
+    /// Counts the turns; 0 while gemini-cli's hooks have announced none.
+    pub id: u64,
+    before: Option<Snapshot>,
+    changed: bool,
+    attempts: u32,
+    retried: bool,
+    /// Whether a tool of ours has been called.
+    pub called: bool,
+}
 
 /// What runs without asking. gemini-cli itself stays in `default` or `plan`, so
 /// that every call still passes the policy here.
@@ -134,6 +161,8 @@ pub struct Client<T, U> {
     pub tools: Option<Endpoint>,
     /// Whether to offer the file and command tools, not only check and delegate.
     pub files: bool,
+    /// What is known of the turn on gemini-cli's screen.
+    pub turn: Turn,
     /// The verification command behind the `check` tool.
     pub check: Option<String>,
     /// Run after each edit; its failure is returned with the edit.
@@ -166,6 +195,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
             notes: Vec::new(),
             tools: None,
             files: false,
+            turn: Turn::default(),
             check: None,
             on_edit: None,
             delegate: None,
@@ -196,6 +226,17 @@ impl<T: Transport, U: Ui> Client<T, U> {
     /// Answers whatever gemini-cli has asked of our tools.
     fn serve_tools(&mut self) {
         while let Some(request) = self.tools.as_mut().and_then(Endpoint::next_request) {
+            // Only gemini-cli's screen leaves its turns to us.
+            if self.hosted {
+                // What was cancelled before this is over.
+                self.interrupts.store(0, Ordering::SeqCst);
+                if request.message["method"] == "grs/hook" {
+                    let answer = self.hook(&request.message["params"]);
+                    let id = request.message["id"].clone();
+                    request.reply(&json!({"jsonrpc": "2.0", "id": id, "result": answer}));
+                    continue;
+                }
+            }
             let offered = tools::definitions(self.files, self.delegate.is_some(), self.hosted);
             if request.message["method"] == "tools/list"
                 && let Some(endpoint) = &mut self.tools
@@ -236,7 +277,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
     /// Runs one of our tools for the model. Returns its result and whether it
     /// failed.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> (String, bool) {
-        let result = match name {
+        self.turn.called = true;
+        let (transcript, interrupts) = (self.turn.transcript.clone(), self.interrupts);
+        let result = turns::while_watching(transcript.as_deref(), interrupts, || match name {
             "check" => self.run_check(),
             "delegate" => self.run_delegate(args),
             // Only about what the user already approved.
@@ -249,11 +292,107 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 self.background.stop(id).map_err(|e| e.to_string())
             }
             _ => self.run_tool(name, args),
-        };
+        });
+        // A helper may have edited, whatever it says of itself.
+        self.turn.changed |= name == "delegate";
+        self.record_turn();
         match result {
             Ok(text) => (text, false),
             Err(text) => (text, true),
         }
+    }
+
+    /// One of gemini-cli's hooks, at the start and end of a turn. Returns what
+    /// the hook prints.
+    fn hook(&mut self, input: &Value) -> Value {
+        if let Some(path) = input["transcript_path"].as_str() {
+            self.turn.transcript = Some(path.into());
+        }
+        match input["hook_event_name"].as_str() {
+            Some("BeforeAgent") => self.turn_begins(input["prompt"].as_str().unwrap_or_default()),
+            Some("AfterAgent") => self.turn_ends(),
+            _ => json!({}),
+        }
+    }
+
+    fn turn_begins(&mut self, prompt: &str) -> Value {
+        // Our own request for a fix carries on the same turn.
+        if self.turn.retried && prompt.starts_with(CHECK_FAILED) {
+            return json!({});
+        }
+        self.turn.retried = false;
+        self.turn.attempts = 0;
+        self.turn.changed = self.turn.any_change;
+        self.turn.id += 1;
+        self.turn.before = snapshot::take(&self.workspace).ok();
+        let Some(dir) = &self.turn.journal else {
+            return json!({});
+        };
+        let journal = Journal {
+            dir,
+            workspace: &self.workspace,
+        };
+        match journal.take_note() {
+            Some(note) => json!({"hookSpecificOutput": {
+                "hookEventName": "BeforeAgent", "additionalContext": note}}),
+            None => json!({}),
+        }
+    }
+
+    fn turn_ends(&mut self) -> Value {
+        self.record_turn();
+        let Some((command, retries)) = self.turn.verify.clone() else {
+            return json!({});
+        };
+        let unchanged =
+            self.turn.before.is_some() && self.turn.before == snapshot::take(&self.workspace).ok();
+        if !self.turn.changed || unchanged {
+            return json!({});
+        }
+        let (transcript, interrupts) = (self.turn.transcript.clone(), self.interrupts);
+        let check = turns::while_watching(transcript.as_deref(), interrupts, || {
+            verify::run(&command, &self.workspace, interrupts)
+        });
+        let message = |text: String| json!({"systemMessage": format!("gemini-rs: {text}")});
+        match check {
+            Err(e) => message(format!("{command} could not run: {e}")),
+            Ok(check) if check.ok => message(format!("{command} passed")),
+            Ok(check) if self.turn.attempts < retries && !self.interrupted() => {
+                self.turn.attempts += 1;
+                self.turn.retried = true;
+                json!({"decision": "deny", "reason": format!(
+                    "{CHECK_FAILED} Fix the cause; do not weaken or skip the check \
+                     `{command}`. Its output ends with:\n\n{}", check.output)})
+            }
+            Ok(_) => message(format!("{command} still fails")),
+        }
+    }
+
+    /// Keeps the files as this turn has left them so far.
+    fn record_turn(&self) {
+        let (Some(dir), Some(before)) = (&self.turn.journal, &self.turn.before) else {
+            return;
+        };
+        if !self.turn.changed {
+            return;
+        }
+        let Ok(after) = snapshot::take(&self.workspace) else {
+            return;
+        };
+        if after == *before {
+            return;
+        }
+        let journal = Journal {
+            dir,
+            workspace: &self.workspace,
+        };
+        let change = Change {
+            id: self.turn.id,
+            before: before.clone(),
+            after,
+        };
+        // The work goes on; only undoing it from outside is lost.
+        let _ = journal.record(&change);
     }
 
     fn run_check(&mut self) -> Result<String, String> {
@@ -406,6 +545,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
         self.stuck = (String::new(), 0);
         if CHANGING.contains(&request.kind.as_str()) {
             self.info.changes += 1;
+            self.turn.changed = true;
         }
         Ok(())
     }

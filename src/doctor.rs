@@ -317,6 +317,14 @@ fn check(agent: &Path, name: &str, server: &str, how: &[&str]) -> io::Result<Vec
         }]);
     };
     let mut findings = judge(first, server);
+    // Only the screen has turns to keep.
+    if server == "grs" {
+        findings.push(finding(
+            !output.contains(crate::native::NO_HOOKS),
+            "gemini-cli tells of its turns",
+            "gemini-cli ran no hooks: undo, verification and Esc will not work".into(),
+        ));
+    }
     findings.push(finding(
         requests
             .iter()

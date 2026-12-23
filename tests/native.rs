@@ -151,3 +151,11 @@ fn the_extension_offers_nothing_to_a_gemini_started_by_hand() {
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(reply["result"]["tools"], json!([]));
 }
+
+#[test]
+fn yolo_starts_the_gemini_screen_in_yolo_mode() {
+    let dir = workspace("yolo");
+    start(&dir, "-y", &[]);
+    let args = read(&dir, "args");
+    assert!(args.contains("--approval-mode\nyolo\n"), "{args}");
+}

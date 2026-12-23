@@ -93,6 +93,19 @@ fn matches(pattern: &str, text: &str) -> bool {
     rest.ends_with(last)
 }
 
+/// A pattern's own text as a regular expression over its JSON form.
+fn literal(text: &str) -> String {
+    let json = Value::from(text).to_string();
+    let mut regex = String::new();
+    for c in json[1..json.len() - 1].chars() {
+        if "\\^.*+?()[]{}|$".contains(c) {
+            regex.push('\\');
+        }
+        regex.push(c);
+    }
+    regex
+}
+
 /// Whether the shell would run exactly the one command the line reads as.
 fn single(line: &str) -> bool {
     !line.contains([
@@ -135,6 +148,36 @@ impl Permissions {
     /// Whether a rule keeps the model away from this workspace file.
     pub fn hides(&self, relative: &Path) -> bool {
         self.denied(&relative.to_string_lossy()).is_some()
+    }
+
+    /// The allow rules in gemini-cli's policy language, for its screen, which
+    /// asks the user before a call reaches us. Like `judge`, a rule covers one
+    /// command and no more; a command in another directory is still asked about.
+    pub fn gemini_rules(&self, server: &str) -> String {
+        // Anything the shell would take as more than one command is left out, and
+        // so is the backslash, which in the JSON form only precedes a quote.
+        // gemini-cli also refuses a quantified group that holds a quantifier, `(?:`
+        // included, so what is optional is an empty alternative instead.
+        const ANY: &str = r#"([^"\\;&|<>`$()]|\\")*"#;
+        self.allow
+            .iter()
+            .filter(|pattern| single(pattern))
+            .map(|pattern| {
+                let body: Vec<String> = pattern.split('*').map(literal).collect();
+                // The arguments as gemini-cli writes them: keys in order, each
+                // between NULs.
+                let regex = format!(
+                    r#"^\{{(\x00"background":true\x00,|\x00"background":false\x00,|)\x00"command":"{}"\x00(,\x00"directory":"\."\x00|)(,\x00"timeout_seconds":[0-9]+\x00|)\}}$"#,
+                    body.join(ANY)
+                );
+                format!(
+                    "\n[[rule]]\nmcpName = \"{server}\"\ntoolName = \"run_command\"\n\
+                     argsPattern = {}\ndecision = \"allow\"\npriority = 100\n\
+                     modes = [\"default\", \"autoEdit\"]\n",
+                    Value::from(regex)
+                )
+            })
+            .collect()
     }
 
     /// `None` leaves the decision to the user.

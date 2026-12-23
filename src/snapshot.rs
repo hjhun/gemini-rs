@@ -1,4 +1,5 @@
 use crate::policy::is_protected;
+use serde_json::{Value, json};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,23 @@ impl PartialEq for Snapshot {
 }
 
 impl Eq for Snapshot {}
+
+impl Snapshot {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({"tree": self.tree, "ignored": self.ignored})
+    }
+
+    pub(crate) fn from_json(value: &Value) -> Option<Self> {
+        Some(Self {
+            tree: value["tree"].as_str()?.to_string(),
+            ignored: value["ignored"]
+                .as_array()?
+                .iter()
+                .map(|path| path.as_str().map(String::from))
+                .collect::<Option<_>>()?,
+        })
+    }
+}
 
 fn root(workspace: &Path) -> io::Result<PathBuf> {
     let root = git(workspace, None, &["rev-parse", "--show-toplevel"])?;

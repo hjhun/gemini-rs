@@ -7,8 +7,12 @@ use crate::policy::ToolRequest;
 use crate::process::INTERRUPTS;
 use crate::rules;
 use crate::session::{self, Setup};
+use crate::state;
 use serde_json::{Value, json};
-use std::io;
+use std::ffi::OsStr;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +25,55 @@ const SERVER: &str = "grs";
 /// Tells the server in the extension where this run's tools are. Without it, as
 /// in a gemini started by hand, it offers none.
 pub const SOCKET: &str = "GEMINI_RS_SOCKET";
+
+/// Said when gemini-cli used our tools but ran none of our hooks.
+pub const NO_HOOKS: &str = "gemini-rs: gemini ran no hooks of gemini-rs, so `gemini-rs undo`, \
+     --verify after turns and Esc stopping a command were off";
+
+/// The socket of the session this process was started in. gemini-cli may strip
+/// variables from what its hooks see, so look at the ones it was started with.
+fn session_socket() -> Option<PathBuf> {
+    if let Some(socket) = std::env::var_os(SOCKET) {
+        return Some(socket.into());
+    }
+    let mut process = std::os::unix::process::parent_id();
+    // gemini-cli is a few shells and node processes up at most.
+    for _ in 0..8 {
+        if process <= 1 {
+            break;
+        }
+        let environment = std::fs::read(format!("/proc/{process}/environ")).ok()?;
+        let prefix = format!("{SOCKET}=");
+        if let Some(value) = environment
+            .split(|byte| *byte == 0)
+            .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+        {
+            return Some(OsStr::from_bytes(value).into());
+        }
+        let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+        let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?;
+        process = parent.trim().parse().ok()?;
+    }
+    None
+}
+
+/// The `hook` command: passes what gemini-cli says on to the session and prints
+/// its answer. It never fails, which gemini-cli would show the user.
+pub fn hook() {
+    let answer = || -> Option<Value> {
+        let input: Value = serde_json::from_reader(io::stdin().lock()).ok()?;
+        let mut stream = UnixStream::connect(session_socket()?).ok()?;
+        let message = json!({"jsonrpc": "2.0", "id": 1, "method": "grs/hook", "params": input});
+        writeln!(stream, "{message}").ok()?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).ok()?;
+        serde_json::from_str::<Value>(&line)
+            .ok()?
+            .get_mut("result")
+            .map(Value::take)
+    };
+    println!("{}", answer().unwrap_or_else(|| json!({})));
+}
 
 /// File and command tools of gemini-cli that ours replace. Its screen keeps
 /// what only it can do, such as asking the user a question.
@@ -88,6 +141,11 @@ impl Host {
     pub fn set_on_edit(&mut self, command: Option<String>) {
         self.0.on_edit = command;
     }
+    /// Has a turn that changed files pass `command`, asking for up to `retries`
+    /// fixes.
+    pub fn set_verify(&mut self, command: Option<String>, retries: u32) {
+        self.0.turn.verify = command.map(|command| (command, retries));
+    }
     pub fn set_permissions(&mut self, permissions: crate::permissions::Permissions) {
         self.0.permissions = permissions;
     }
@@ -144,6 +202,21 @@ fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
         directory.join("gemini-extension.json"),
         manifest.to_string(),
     )?;
+    // gemini-cli reads a linked extension where it is, so this takes effect even
+    // when the extension is registered already.
+    let program = std::env::current_exe()?.display().to_string();
+    let program = format!("'{}' hook", program.replace('\'', r"'\''"));
+    let hook = |timeout: u64| {
+        json!([{"hooks": [{"name": "gemini-rs", "type": "command",
+                           "command": program, "timeout": timeout}]}])
+    };
+    let hooks = json!({"hooks": {
+        "BeforeAgent": hook(60_000),
+        // The user's check runs inside this one.
+        "AfterAgent": hook(3_600_000),
+    }});
+    std::fs::create_dir_all(directory.join("hooks"))?;
+    std::fs::write(directory.join("hooks/hooks.json"), hooks.to_string())?;
     let installed = std::fs::read_to_string(record(home))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
@@ -195,6 +268,7 @@ pub fn run(
     host.0.interrupts = &INTERRUPTS;
     host.0.files = own_tools;
     host.0.hosted = true;
+    host.0.turn.journal = Some(state::dir());
     if setup.delegate {
         let helpers = Setup {
             delegate: false,
@@ -207,12 +281,13 @@ pub fn run(
         ));
     }
     configure(&mut host);
+    host.0.turn.any_change = !own_tools;
 
     let mut command = Command::new(&setup.agent);
     command.current_dir(workspace);
     if let Some(endpoint) = &endpoint {
         command.env(SOCKET, endpoint.socket());
-        let mut policy = allowed();
+        let mut policy = allowed() + &host.0.permissions.gemini_rules(SERVER);
         if own_tools {
             policy += REPLACED;
             let prompt = endpoint.directory().join("system.md");
@@ -255,6 +330,9 @@ pub fn run(
             "gemini-rs: gemini never loaded its tools (extensions or MCP turned off?); \
              use gemini-rs --gemini-tools"
         );
+    }
+    if host.0.turn.called && host.0.turn.id == 0 {
+        eprintln!("{NO_HOOKS}");
     }
     Ok(status.success())
 }

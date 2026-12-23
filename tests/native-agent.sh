@@ -33,6 +33,11 @@ ask() {
 : >replies.jsonl
 ask '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' >/dev/null
 ask '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >>replies.jsonl
-while read -r call; do
-    ask "$call" >>replies.jsonl
+# A line "sh ..." is run instead, as what happens around the calls: the user,
+# gemini-cli's hooks. $command is gemini-rs, fd 3 and 4 its tools.
+while IFS= read -r call; do
+    case $call in
+    'sh '*) eval "${call#sh }" ;;
+    *) ask "$call" >>replies.jsonl ;;
+    esac
 done <calls.jsonl

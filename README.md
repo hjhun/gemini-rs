@@ -21,16 +21,32 @@
   바꿀 문자열만 보입니다(Ctrl-O로 펼침). auto-edit 모드에서는 `edit`, `write`를
   묻지 않고, plan 모드에서는 변경이 막힙니다.
 - 승인 창에서 "Allow tool for this session"을 `run_command`에 고르면 이후의
-  **모든 명령**을 묻지 않습니다.
+  **모든 명령**을 묻지 않습니다. 특정 명령만 허용하려면
+  [`permissions.json`의 `allow`](#허용거부-규칙)를 쓰십시오.
 - 작업 디렉터리 밖과 `.env` 같은 보호 파일은 `read_outside`로만 읽으며 승인을
   묻습니다. 내장 차단 규칙과 `permissions.json`의 `deny`는 도구 안에서 적용합니다.
-  `allow` 규칙은 이 화면에는 적용되지 않습니다.
-- **Esc는 실행 중인 명령을 멈추지 못합니다.** gemini-cli가 도구에 취소를 알리지
-  않아, 명령은 끝나거나 시간 제한까지 계속 돌고 다음 도구 호출은 그때까지
-  기다립니다. 오래 걸리는 명령은 `background`로 실행하게 하십시오.
-- `-c`, `--resume`, `--model`, `--plan`, `--verify`(`check` 도구), `--on-edit`는 이 화면에도
-  적용됩니다. 턴 뒤 자동 검증, `/undo`, `/review`, `/parallel`은 `--classic`에만
-  있습니다.
+  `allow`에 맞는 명령은 gemini-cli의 정책 규칙으로 넘겨 묻지 않게 합니다. 이
+  화면에서는 `directory`를 따로 지정한 명령과, `*` 자리에 백슬래시가 든 명령은
+  규칙에 맞아도 묻습니다.
+- **Esc를 누르면 실행 중인 명령과 검증을 멈춥니다.** gemini-cli는 도구에 취소를
+  알리지 않으므로, gemini-cli의 대화 기록 파일을 보고 감지합니다. `background`로
+  시작한 명령은 계속 돕니다.
+- **되돌리기:** git 저장소에서는 파일을 바꾼 턴을 기록합니다. `gemini-rs diff`로
+  마지막 턴의 변경을 보고 `gemini-rs undo`로 되돌립니다. 다시 실행하면 그 앞의
+  턴을 되돌립니다(최대 20개). 화면 안에서는 `!gemini-rs undo`로 실행합니다. 그
+  뒤에 파일이 바뀌었으면 되돌리지 않고, 되돌린 사실은 다음 질문과 함께 모델에게
+  알립니다.
+- **턴 뒤 검증:** `--verify <cmd>`를 주면 파일이 바뀐 턴 뒤에 실행합니다. 실패하면
+  출력을 모델에게 돌려주고 다시 고치게 합니다(`--retries`, 기본 3). 승인 없이
+  실행합니다.
+- **yolo:** `gemini-rs -y`로 시작하거나 화면에서 Ctrl-Y로 켭니다. 모든 호출을
+  묻지 않고 실행합니다. 내장 차단 규칙과 `deny`는 그대로 적용됩니다. 신뢰하지 않은
+  폴더이거나 관리자가 yolo를 끈 환경에서는 gemini-cli가 거절합니다. `-p`와
+  `--classic`에서는 `/auto`와 같습니다.
+- `-c`, `--resume`, `--model`, `--plan`, `--on-edit`도 이 화면에 적용됩니다.
+  `/review`, `/parallel`은 `--classic`에만 있습니다.
+- 되돌리기, 턴 뒤 검증, Esc 감지는 gemini-cli의 hook을 씁니다. hook이 꺼져 있으면
+  동작하지 않으며, 끝낼 때 알려 줍니다.
 
 `--classic`은 gemini-rs 자체의 줄 단위 화면입니다. `-p`와 `--parallel`도 이 방식으로
 동작합니다. 아래의 "승인 정책"부터 "검증"까지는 이 방식의 설명입니다.
@@ -45,12 +61,12 @@ gemini-rs doctor          # --agent-path <gemini> 로 대상 지정 가능
 ```
 
 설치된 gemini-cli를 임시 홈에서 가짜 모델 서버에 연결해, 모델에게 전달되는 도구와
-프롬프트, skill 목록, 도구 호출 한 번을 검사합니다. 로그인과 네트워크가 필요 없고
+프롬프트, skill 목록, 도구 호출 한 번, 턴 hook을 검사합니다. 로그인과 네트워크가 필요 없고
 사용자의 설정은 건드리지 않습니다. `FAIL`이 있으면 종료 코드가 1이며, 고쳐질 때까지
 `gemini-rs --gemini-tools`를 쓰십시오.
 
 검사하지 못하는 것: 조직 관리자가 로그인 계정에 건 MCP·extension 차단, 화면의
-표시와 승인 창, 실제 모델의 동작.
+표시와 승인 창, 실제 모델의 동작, `allow` 규칙의 적용, Esc 감지.
 
 GitHub Actions(`compat.yml`)가 매주 0.74.1과 최신 gemini-cli에 같은 검사를 합니다.
 
@@ -140,6 +156,7 @@ cargo install --path . --locked
 | `--agent-path <p>` | 사용할 gemini 실행 파일 |
 | `-c`, `--resume <id>` | 이 디렉터리의 마지막 세션 또는 지정 세션 이어가기 |
 | `--model <id>`, `--plan` | 모델 선택, 읽기 전용 계획 모드 |
+| `-y`, `--yolo` | 묻지 않고 실행. 차단 규칙은 계속 적용 |
 | `--verify <cmd>`, `--retries <n>` | 변경 후 통과해야 하는 명령과 수정 요청 횟수 |
 | `--no-rules` | gemini-rs의 작업 규칙과 `AGENTS.md`를 붙이지 않음 |
 | `--install-rules`, `--remove-rules` | 작업 규칙을 `~/.gemini/GEMINI.md`에 넣거나 뺌 |
@@ -175,7 +192,7 @@ cargo install --path . --locked
 | `default` | 질문 | 질문 | Shift+Tab, `/default` |
 | `auto-edit` | 자동 승인 | 질문 | Shift+Tab, `/auto-edit` |
 | `plan` | 불가 | 읽기 전용 | Shift+Tab, `/plan` |
-| `auto` | 자동 승인 | 자동 승인 | `/auto`만 |
+| `auto` | 자동 승인 | 자동 승인 | `/auto`, `-y` |
 
 - 입력 중에 Shift+Tab을 누르면 입력한 내용은 그대로 두고 프롬프트만 바뀝니다.
   응답이 진행 중일 때는 바뀌지 않습니다.

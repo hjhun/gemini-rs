@@ -15,5 +15,6 @@ pub mod snapshot;
 pub mod state;
 pub mod subagent;
 pub mod tools;
+pub mod turns;
 pub mod ui;
 pub mod verify;
