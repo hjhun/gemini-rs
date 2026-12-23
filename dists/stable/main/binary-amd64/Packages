@@ -44,3 +44,26 @@ Description: terminal coding agent that drives the official gemini-cli
  gemini-cli is not part of this package. Install it with
  "npm install -g @google/gemini-cli" and sign in with it once.
 
+Package: gemini-rs
+Architecture: amd64
+Version: 0.1.0-3
+Priority: optional
+Section: devel
+Maintainer: Hwankyu Jhun <36876573+hjhun@users.noreply.github.com>
+Installed-Size: 3856
+Depends: libc6 (>= 2.34), libgcc-s1, git
+Filename: pool/main/g/gemini-rs/gemini-rs_0.1.0-3_amd64.deb
+Size: 1079096
+MD5sum: 413a3bca63543c47fa1a13b3b519f424
+SHA1: df5435275be7787864ca77871449fcfe9c422cc5
+SHA256: cdc4b97580b9d6b2209ea6abb88b58087dd20c9f26cd8e3f50033c2cc50e6e9f
+SHA512: 0c2363268344a9ac4e4296196d3011bbe448b3abde49d1dd2c40daeb94d6f23ab7be087ba37b92c9b183b5a47465545524eceb2923a5f4190e617df31051562e
+Homepage: https://github.com/hjhun/gemini-rs
+Description: terminal coding agent that drives the official gemini-cli
+ gemini-rs runs gemini-cli in its ACP mode, so that signing in and calling
+ models stay with the official tool, and adds an approval policy, permission
+ modes, verification after changes, undo, review and parallel tasks.
+ .
+ gemini-cli is not part of this package. Install it with
+ "npm install -g @google/gemini-cli" and sign in with it once.
+
