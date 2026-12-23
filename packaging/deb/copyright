@@ -1,0 +1,8 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: gemini-rs
+Source: https://github.com/hjhun/gemini-rs
+
+Files: *
+Copyright: 2026 Hwankyu Jhun
+License: none
+ No license has been chosen yet; all rights are reserved.

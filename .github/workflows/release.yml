@@ -1,0 +1,132 @@
+name: Release
+# Tag vX.Y.Z or vX.Y.Z-N builds gemini-rs_X.Y.Z-N_{amd64,arm64}.deb and publishes them.
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  deb:
+    # The older runner, so that the package also installs on Ubuntu 22.04.
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - {arch: amd64, target: x86_64-unknown-linux-gnu, objdump: objdump, strip: strip}
+          - {arch: arm64, target: aarch64-unknown-linux-gnu, objdump: aarch64-linux-gnu-objdump, strip: aarch64-linux-gnu-strip}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Version from tag
+        run: |
+          tag=${GITHUB_REF_NAME#v}
+          [[ "$tag" == *-* ]] || tag="$tag-1"
+          echo "VERSION=$tag" >> "$GITHUB_ENV"
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: Cross tools
+        if: matrix.arch == 'arm64'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu qemu-user
+      - name: Tests (amd64 only)
+        if: matrix.arch == 'amd64'
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Build deb
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          OBJDUMP: ${{ matrix.objdump }}
+          STRIP: ${{ matrix.strip }}
+        run: packaging/deb/build-deb.sh ${{ matrix.target }} ${{ matrix.arch }} "$VERSION" dist
+      - name: Lint
+        run: |
+          sudo apt-get install -y lintian
+          lintian --fail-on error --tag-display-limit 0 dist/*.deb
+      - name: Smoke test
+        run: |
+          d=$(mktemp -d)
+          dpkg-deb -x dist/*.deb "$d"
+          dpkg-deb -I dist/*.deb
+          if [ "${{ matrix.arch }}" = amd64 ]; then
+            "$d/usr/bin/gemini-rs" --version
+          else
+            file "$d/usr/bin/gemini-rs" | grep -q aarch64
+            qemu-aarch64 -L /usr/aarch64-linux-gnu "$d/usr/bin/gemini-rs" --version
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: deb-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+  publish:
+    needs: deb
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: deb-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && sha256sum *.deb > SHA256SUMS && cat SHA256SUMS && cd ..
+          cat > notes.md <<'EOF'
+          A terminal coding agent that drives the official gemini-cli over ACP.
+
+          Install from the apt repository https://hjhun.github.io/gemini-rs (see
+          the README), or download a package to /tmp and run:
+
+              sudo apt install ./gemini-rs_<version>_amd64.deb
+
+          gemini-cli is installed separately. Verify downloads with SHA256SUMS.
+          EOF
+          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS \
+            --title "gemini-rs $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+  apt:
+    # Adds the packages to the signed apt repository on the gh-pages branch
+    # (served by GitHub Pages). Needs the APT_SIGNING_KEY secret.
+    needs: publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: apt-repository
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: gh-pages
+          path: site
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: deb-*
+          path: dist
+          merge-multiple: true
+      - name: Update the repository
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          [ -n "$APT_SIGNING_KEY" ] || { echo "::error::APT_SIGNING_KEY is not set"; exit 1; }
+          sudo apt-get install -y apt-utils
+          export GNUPGHOME=$(mktemp -d)
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+          packaging/apt/update-repo.sh site dist/*.deb
+          gpg --verify site/dists/stable/InRelease
+      - name: Push gh-pages
+        run: |
+          cd site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "apt: $GITHUB_REF_NAME"
+          git push origin HEAD:gh-pages

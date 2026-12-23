@@ -6,6 +6,24 @@
 
 ## 설치
 
+Ubuntu 22.04 이상(amd64, arm64)은 apt 저장소로 설치합니다.
+
+```bash
+sudo curl -fsSL https://hjhun.github.io/gemini-rs/gemini-rs.gpg \
+  -o /usr/share/keyrings/gemini-rs.gpg
+echo "deb [signed-by=/usr/share/keyrings/gemini-rs.gpg] https://hjhun.github.io/gemini-rs stable main" \
+  | sudo tee /etc/apt/sources.list.d/gemini-rs.list
+sudo apt update && sudo apt install gemini-rs
+```
+
+gemini-cli는 따로 설치해 한 번 로그인해야 합니다(아래 참고).
+이후 새 버전은 `sudo apt update && sudo apt upgrade`로 받습니다.
+
+`cargo install --path .`로 먼저 설치한 적이 있으면 `cargo uninstall gemini-rs`로
+지우십시오. `~/.cargo/bin`이 PATH에서 앞서 apt로 설치한 것을 가립니다.
+
+### 소스에서 빌드
+
 - Linux, Rust 1.88 이상, git
 - ACP를 지원하는 gemini-cli (npm 0.74.1에서 확인. 스냅 0.73.0은 응답이 없었습니다)
 - 공식 `gemini`를 한 번 실행해 로그인한 상태
@@ -167,3 +185,12 @@ git worktree remove --force <worktree> && git branch -D <branch>   # 버리기
 cargo test
 cargo clippy --all-targets -- -D warnings
 ```
+## 릴리스
+
+`Cargo.toml`의 버전에 맞춰 태그 `vX.Y.Z-N`을 올리면 GitHub Actions가 deb를 만들어
+릴리스에 올리고 `gh-pages`의 서명된 apt 저장소를 갱신합니다. 서명 키는 Actions
+secret `APT_SIGNING_KEY`에만 있습니다.
+
+## 라이선스
+
+아직 정하지 않았습니다(모든 권리 보유).
