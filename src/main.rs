@@ -5,6 +5,7 @@ use gemini_rs::permissions::{self, Permissions};
 use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
 use gemini_rs::rules;
 use gemini_rs::session::{self, Setup};
+use gemini_rs::thinking::{self, Outcome};
 use gemini_rs::turns::Journal;
 use gemini_rs::ui::{TerminalUi, sanitize};
 use gemini_rs::{doctor, mcp, native, snapshot, state, verify};
@@ -24,10 +25,14 @@ const USAGE: &str = "usage: gemini-rs [options]
 On a terminal this is gemini-cli's own screen, with gemini-rs's tools for files
 and commands. -p, --parallel and --classic use gemini-rs's own line interface.
 
+  prompt                 print the system prompt for this directory; --default
+                         prints ours, to start ~/.gemini-rs/system.md from
   doctor                 check that this gemini-cli still works with gemini-rs
                          (no sign-in or network; takes --agent-path)
   diff, undo             show or revert what the last turn on the screen changed
                          (in gemini, type !gemini-rs undo; takes --cwd)
+      --no-relay         let gemini read the terminal itself; the relay holds an
+                         Enter that follows Korean text until gemini has it
       --classic          gemini-rs's own line interface, with its / commands
       --remove-extension unregister the gemini extension gemini-rs added
   -p, --prompt <text>    run one turn and exit
@@ -36,6 +41,9 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
   -c, --continue         resume the last session of this workspace
       --resume <id>      resume a session
       --model <id>       choose a model
+      --thinking <l>     how hard gemini-3.8-flash thinks: low, medium (set the
+                         first time), high, or default to take ours out; kept in
+                         gemini's settings.json, so plain gemini too
       --plan             start in read-only plan mode
   -y, --yolo             run every call without asking; deny rules still hold
       --verify <cmd>     after a turn that changes something, this must pass
@@ -75,6 +83,8 @@ struct Options {
     resume: Option<String>,
     continue_last: bool,
     model: Option<String>,
+    /// `--thinking`, to be written to gemini-cli's settings.
+    thinking: Option<String>,
     plan: bool,
     /// Run without asking; the deny rules still hold.
     yolo: bool,
@@ -88,6 +98,8 @@ struct Options {
     own_tools: bool,
     on_edit: Option<String>,
     classic: bool,
+    /// Pass typing on to gemini's screen ourselves.
+    relay: bool,
     remove_extension: bool,
     /// For `doctor`: the screen without a terminal, asking one thing.
     headless_screen: Option<String>,
@@ -105,6 +117,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         resume: None,
         continue_last: false,
         model: None,
+        thinking: None,
         plan: false,
         yolo: false,
         verify: None,
@@ -117,6 +130,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         own_tools: true,
         on_edit: None,
         classic: false,
+        relay: true,
         remove_extension: false,
         headless_screen: None,
         headless_ask: None,
@@ -132,6 +146,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "-c" | "--continue" => options.continue_last = true,
             "--resume" => options.resume = Some(value()?),
             "--model" => options.model = Some(value()?),
+            "--thinking" => options.thinking = Some(value()?),
             "--plan" => options.plan = true,
             "-y" | "--yolo" => options.yolo = true,
             "--verify" => options.verify = Some(value()?),
@@ -153,6 +168,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--verbose" => options.verbose = true,
             "--gemini-tools" => options.own_tools = false,
             "--classic" => options.classic = true,
+            "--no-relay" => options.relay = false,
             "--remove-extension" => options.remove_extension = true,
             "--headless-screen" => options.headless_screen = Some(value()?),
             "--headless-ask" => options.headless_ask = Some(value()?),
@@ -717,7 +733,7 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
     }
     let permissions = permissions(workspace)?;
     let setup = setup(options, options.model.clone());
-    native::run(&setup, workspace, &args, |host| {
+    native::run(&setup, workspace, &args, options.relay, |host| {
         host.set_check(options.verify.clone());
         host.set_on_edit(options.on_edit.clone());
         host.set_verify(options.verify.clone(), options.retries);
@@ -732,6 +748,7 @@ fn run(options: Options) -> io::Result<bool> {
         println!("the gemini-rs extension was removed");
         return Ok(true);
     }
+    thinking_level(options.thinking.as_deref())?;
     let workspace = options.cwd.canonicalize()?;
     process::catch_interrupts();
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -803,6 +820,66 @@ fn last_turn(command: &str, args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// Sets how hard the model thinks: as asked, or MEDIUM the first time.
+fn thinking_level(asked: Option<&str>) -> io::Result<()> {
+    let (home, state) = (rules::home(), state::dir());
+    if let Some(level) = asked {
+        return thinking::set(&home, &state, (level != "default").then_some(level));
+    }
+    match thinking::first_run(&home, &state) {
+        Ok(Outcome::Nothing) => {}
+        Ok(Outcome::Added) => eprintln!(
+            "gemini-rs: {} now thinks at MEDIUM (set in ~/.gemini/settings.json, so in \
+             plain gemini too); --thinking default takes it out",
+            thinking::MODEL
+        ),
+        Ok(Outcome::Manual(snippet)) => eprintln!(
+            "gemini-rs: ~/.gemini/settings.json cannot be rewritten without losing its \
+             comments. To have {} think at MEDIUM, merge this into it:\n{snippet}",
+            thinking::MODEL
+        ),
+        // Not worth keeping the user from working.
+        Err(e) => eprintln!(
+            "gemini-rs: the thinking level was not set: {}",
+            sanitize(&e.to_string())
+        ),
+    }
+    Ok(())
+}
+
+/// `prompt`: what the model is told, or what ours says before it is filled in.
+fn prompt(args: impl Iterator<Item = String>) -> ExitCode {
+    let (default, args): (Vec<_>, Vec<_>) = args.partition(|a| a == "--default");
+    let options = match parse(args.into_iter()) {
+        Ok(Some(options)) => options,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    if !default.is_empty() {
+        print!("{}", rules::default_prompt());
+        return ExitCode::SUCCESS;
+    }
+    let result = options.cwd.canonicalize().and_then(|workspace| {
+        rules::system_prompt(&workspace, &rules::home(), "grs", options.rules)
+    });
+    match result {
+        Ok(prompt) => {
+            if let Some(warning) = prompt.warning {
+                eprintln!("gemini-rs: {}", sanitize(&warning));
+            }
+            print!("{}", sanitize(&prompt.text));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("gemini-rs: {}", sanitize(&error.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn doctor(args: impl Iterator<Item = String>) -> ExitCode {
     let agent = match parse(args) {
         Ok(Some(options)) => options.agent,
@@ -848,6 +925,9 @@ fn main() -> ExitCode {
     }
     if let Some(command) = args.next_if(|a| a == "undo" || a == "diff") {
         return last_turn(&command, args);
+    }
+    if args.next_if(|a| a == "prompt").is_some() {
+        return prompt(args);
     }
     if args.next_if(|a| a == "doctor").is_some() {
         return doctor(args);

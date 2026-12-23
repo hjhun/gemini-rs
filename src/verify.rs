@@ -1,9 +1,7 @@
 use crate::client::{Client, Transport, Ui};
-use crate::process::Tracked;
+use crate::process::{self, Tracked};
 use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -13,6 +11,8 @@ use std::time::{Duration, Instant};
 const TAIL: usize = 6000;
 /// How long to read what is left after the command has ended.
 const DRAIN: Duration = Duration::from_secs(1);
+/// Longest the user's check may take.
+pub const CHECK_TIME: Duration = Duration::from_secs(30 * 60);
 
 pub struct Check {
     pub ok: bool,
@@ -25,9 +25,11 @@ pub struct Turn {
     pub verified: Option<bool>,
 }
 
-fn keep_tail(bytes: &mut Vec<u8>, limit: usize) {
-    let excess = bytes.len().saturating_sub(limit);
-    bytes.drain(..excess);
+/// The end of what a command has written.
+struct Tail {
+    bytes: Vec<u8>,
+    cut: bool,
+    last: Instant,
 }
 
 /// How a command ended.
@@ -37,6 +39,8 @@ pub struct Ran {
     pub output: String,
     pub interrupted: bool,
     pub timed_out: bool,
+    /// How long it had written nothing when it ended.
+    pub quiet: Duration,
 }
 
 /// Told, about once a second, how long a command has run and what it has
@@ -48,7 +52,7 @@ const REPORT: Duration = Duration::from_secs(1);
 
 /// Runs the user's own check command.
 pub fn run(command: &str, workspace: &Path, interrupts: &AtomicUsize) -> io::Result<Check> {
-    run_reporting(command, workspace, interrupts, &mut |_, _| {})
+    run_reporting(command, workspace, interrupts, CHECK_TIME, &mut |_, _| {})
 }
 
 /// `run`, reporting to `watch` meanwhile.
@@ -56,15 +60,19 @@ pub fn run_reporting(
     command: &str,
     workspace: &Path,
     interrupts: &AtomicUsize,
+    limit: Duration,
     watch: &mut Watch,
 ) -> io::Result<Check> {
-    let ran = run_watched(command, workspace, interrupts, TAIL, Duration::MAX, watch)?;
+    let ran = run_watched(command, workspace, interrupts, TAIL, limit, watch)?;
     let mut output = ran.output;
     if ran.interrupted {
         output.push_str("\n(interrupted)");
     }
+    if ran.timed_out {
+        output.push_str(&format!("\n(stopped after {}s)", limit.as_secs()));
+    }
     Ok(Check {
-        ok: ran.code == Some(0) && !ran.interrupted,
+        ok: ran.code == Some(0) && !ran.interrupted && !ran.timed_out,
         output,
     })
 }
@@ -97,24 +105,25 @@ pub fn run_watched(
     timeout: Duration,
     watch: &mut Watch,
 ) -> io::Result<Ran> {
-    let mut child = Command::new("sh")
-        .args(["-c", &format!("exec 2>&1\n{command}")])
-        .current_dir(workspace)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .process_group(0)
-        .spawn()?;
+    let mut child = process::shell(command, workspace).spawn()?;
     let group = -(child.id() as libc::pid_t);
     let _tracked = Tracked::new(child.id());
     let mut stdout = child.stdout.take().expect("stdout was piped");
-    let tail = Arc::new(Mutex::new(Vec::new()));
+    let tail = Arc::new(Mutex::new(Tail {
+        bytes: Vec::new(),
+        cut: false,
+        last: Instant::now(),
+    }));
     let collected = Arc::clone(&tail);
     let reader = thread::spawn(move || {
         let mut buffer = [0; 4096];
         while let Ok(n @ 1..) = stdout.read(&mut buffer) {
             let mut tail = collected.lock().unwrap_or_else(PoisonError::into_inner);
-            tail.extend_from_slice(&buffer[..n]);
-            keep_tail(&mut tail, limit);
+            tail.bytes.extend_from_slice(&buffer[..n]);
+            let excess = tail.bytes.len().saturating_sub(limit);
+            tail.bytes.drain(..excess);
+            tail.cut |= excess > 0;
+            tail.last = Instant::now();
         }
     });
     // SAFETY: kill only takes a process group id and a signal number.
@@ -137,11 +146,20 @@ pub fn run_watched(
         if reported.elapsed() >= REPORT {
             reported = Instant::now();
             // Not held while reporting, which writes to a socket.
-            let so_far = tail.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            watch(started.elapsed(), &so_far);
+            let so_far = tail
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .bytes
+                .clone();
+            watch(started.elapsed(), &so_far[..process::complete(&so_far)]);
         }
         thread::sleep(Duration::from_millis(50));
     };
+    let quiet = tail
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last
+        .elapsed();
     // Background children would otherwise hold the pipe open.
     kill();
     // A daemon that left the group may never close it, so do not wait for that.
@@ -152,9 +170,10 @@ pub fn run_watched(
     let tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
     Ok(Ran {
         code: status.code(),
-        output: String::from_utf8_lossy(&tail).into_owned(),
+        output: process::text(&tail.bytes, tail.cut),
         interrupted,
         timed_out,
+        quiet,
     })
 }
 

@@ -105,17 +105,88 @@ pub fn remove(home: &Path) -> io::Result<PathBuf> {
     Ok(file)
 }
 
-/// The system prompt for a session that uses gemini-rs's tools.
-pub fn system_prompt(workspace: &Path, home: &Path, rules: bool) -> String {
-    let mut text = include_str!("system.md").to_string();
-    if rules {
-        // Installed rules arrive with gemini-cli's memory.
-        if let Some(rules) = guidance(workspace, home) {
-            text += "\n";
-            text += &rules;
-        }
+/// gemini-rs's own system prompt, with the tools' names still to be filled in.
+pub fn default_prompt() -> String {
+    format!(
+        "{}\n{}",
+        include_str!("system.md"),
+        include_str!("rules.md")
+    )
+}
+
+/// Where the user may put a prompt that replaces ours.
+pub fn prompt_file(home: &Path) -> PathBuf {
+    home.join(".gemini-rs/system.md")
+}
+
+/// A system prompt and what the user should hear about it.
+#[derive(Debug)]
+pub struct Prompt {
+    pub text: String,
+    pub warning: Option<String>,
+}
+
+/// The user's own prompt file. One that is there but unusable is an error:
+/// falling back to ours would go unnoticed.
+fn user_prompt(home: &Path) -> io::Result<Option<String>> {
+    let file = prompt_file(home);
+    let unusable = |why: &str| io::Error::other(format!("{}: {why}", file.display()));
+    match fs::read_to_string(&file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unusable(&e.to_string())),
+        Ok(text) if text.trim().is_empty() => Err(unusable("the file is empty")),
+        Ok(text) => Ok(Some(text)),
     }
-    text
+}
+
+/// The system prompt for a session that uses gemini-rs's tools, which the model
+/// sees under the name of their MCP `server`.
+pub fn system_prompt(
+    workspace: &Path,
+    home: &Path,
+    server: &str,
+    rules: bool,
+) -> io::Result<Prompt> {
+    let (mut text, warning, extra) = match user_prompt(home)? {
+        Some(text) => {
+            let warning = (!text.contains("${AgentSkills}")).then(|| {
+                format!(
+                    "{} has no ${{AgentSkills}}, so the model is not told of any skill",
+                    prompt_file(home).display()
+                )
+            });
+            let extra = agents_md(workspace).map(|text| repository(&text));
+            (text, warning, extra)
+        }
+        // Installed rules arrive with gemini-cli's memory.
+        None if installed(home) => {
+            let extra = agents_md(workspace).map(|text| repository(&text));
+            (include_str!("system.md").to_string(), None, extra)
+        }
+        None => {
+            let extra = agents_md(workspace).map(|text| repository(&text));
+            let text = if rules {
+                default_prompt()
+            } else {
+                include_str!("system.md").to_string()
+            };
+            (text, None, extra)
+        }
+    };
+    // Only gemini-cli's screen has a tool of its own for reading outside.
+    if server != "grs" {
+        text = text
+            .split_inclusive('\n')
+            .filter(|line| !line.contains("${rs}read_outside"))
+            .collect();
+    }
+    text = text.replace("${rs}", &format!("mcp_{server}_"));
+    // The repository's text goes in as it is written.
+    if rules && let Some(extra) = extra {
+        text += "\n";
+        text += &extra;
+    }
+    Ok(Prompt { text, warning })
 }
 
 /// What a session still has to be told with its first prompt.

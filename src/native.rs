@@ -5,13 +5,14 @@ use crate::client::{Client, Transport, Ui};
 use crate::mcp::Endpoint;
 use crate::policy::ToolRequest;
 use crate::process::INTERRUPTS;
+use crate::relay::Relay;
 use crate::rules;
 use crate::session::{self, Setup};
 use crate::state;
 use crate::turns;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -217,6 +218,8 @@ fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
             "command": std::env::current_exe()?,
             "args": ["mcp-proxy"],
             "env": {SOCKET: format!("${SOCKET}")},
+            // Longer than any call of ours: the check may take half an hour.
+            "timeout": 35 * 60 * 1000,
         }},
     });
     std::fs::write(
@@ -284,6 +287,7 @@ pub fn run(
     setup: &Setup,
     workspace: &Path,
     args: &[String],
+    relay: bool,
     configure: impl FnOnce(&mut Host),
 ) -> io::Result<bool> {
     let home = rules::home();
@@ -327,7 +331,11 @@ pub fn run(
         if own_tools {
             policy += REPLACED;
             let prompt = endpoint.directory().join("system.md");
-            std::fs::write(&prompt, rules::system_prompt(workspace, &home, setup.rules))?;
+            let system = rules::system_prompt(workspace, &home, SERVER, setup.rules)?;
+            if let Some(warning) = system.warning {
+                eprintln!("gemini-rs: {warning}");
+            }
+            std::fs::write(&prompt, system.text)?;
             command.env("GEMINI_SYSTEM_MD", prompt);
             let file = endpoint.directory().join("tools.toml");
             std::fs::write(&file, policy)?;
@@ -356,10 +364,23 @@ pub fn run(
             Ok(())
         });
     }
+    let mut typing = None;
+    if relay && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        match Relay::start() {
+            Ok((input, relay)) => {
+                command.stdin(input);
+                typing = Some(relay);
+            }
+            Err(error) => eprintln!("gemini-rs: typing goes to gemini as it is: {error}"),
+        }
+    }
     let mut child = command
         .spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", setup.agent)))?;
-    let status = host.0.host(&mut child)?;
+    let status = host.0.host(&mut child);
+    // The terminal is the user's again before anything more is said.
+    drop(typing);
+    let status = status?;
     let listed = host.0.tools.as_ref().is_some_and(|t| t.listed);
     if own_tools && !listed {
         eprintln!(

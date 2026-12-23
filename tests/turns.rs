@@ -158,7 +158,8 @@ fn a_turn_can_be_looked_at_and_undone_afterwards() {
         context.contains("reverted") && context.contains("a.txt"),
         "{context}"
     );
-    assert!(result(&dir, 31)["hookSpecificOutput"].is_null());
+    let next = result(&dir, 31)["hookSpecificOutput"].to_string();
+    assert!(!next.contains("reverted"), "{next}");
 }
 
 #[test]
@@ -225,7 +226,9 @@ fn a_hook_reaches_the_session_even_without_the_variable() {
             write(11, "a.txt", "changed\n"),
         ],
     );
-    assert_eq!(read(&dir, "hook.out").trim(), "{}");
+    // Only the session answers with the reminder.
+    let out = read(&dir, "hook.out");
+    assert!(out.contains("[gemini-rs]"), "{out}");
     assert!(ask(&dir, "undo").1, "the turn was not recorded");
     // Without a session there is nothing to tell, and nothing to fail.
     let out = command(&dir, BIN)
@@ -400,4 +403,50 @@ fn yolo_reads_outside_the_workspace_without_a_second_call() {
     assert_eq!(result(&dir, 11)["isError"], true);
     start(&dir, "-y", &calls);
     assert!(text(&dir, 11).contains("far away"), "{}", text(&dir, 11));
+}
+
+/// gemini-cli's AfterAgent, with what the model said last.
+fn answered(id: u64, response: &str) -> String {
+    let input = json!({"prompt_response": response, "stop_hook_active": false});
+    hook(id, "AfterAgent", input)
+}
+
+#[test]
+fn every_turn_is_reminded_of_the_rules_that_get_lost() {
+    let dir = workspace("remind");
+    start(&dir, "", &[before(10, "one")]);
+    let context = result(&dir, 10)["hookSpecificOutput"]["additionalContext"].to_string();
+    assert!(
+        context.contains("requirement") && context.contains("unverified"),
+        "{context}"
+    );
+}
+
+#[test]
+fn an_empty_reply_after_a_tool_call_is_asked_for_once() {
+    let dir = workspace("empty");
+    let read_a = |id| call(id, "read", json!({"path": "a.txt"}));
+    start(
+        &dir,
+        "",
+        &[
+            before(10, "one"),
+            read_a(11),
+            answered(12, "[no response text]"),
+            before(13, "Your last reply was empty. Answer."),
+            answered(14, "[no response text]"),
+            // Nothing was done in this turn.
+            before(20, "two"),
+            answered(21, "[no response text]"),
+            before(30, "three"),
+            read_a(31),
+            answered(32, "done"),
+        ],
+    );
+    assert_eq!(result(&dir, 12)["decision"], "deny");
+    let reason = result(&dir, 12)["reason"].as_str().unwrap().to_string();
+    assert!(reason.starts_with("Your last reply was empty"), "{reason}");
+    for id in [14, 21, 32] {
+        assert!(result(&dir, id)["decision"].is_null(), "{id}");
+    }
 }

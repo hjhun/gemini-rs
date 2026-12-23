@@ -438,3 +438,64 @@ fn auto_runs_commands_but_what_is_denied_stays_denied() {
     let outside = json!({"kind": "read", "title": "Allow access to absolute path: /x"});
     assert_eq!(answer_in(Access::Auto, outside), ("no".to_string(), true));
 }
+
+const DEFAULTS: [&str; 6] = [
+    "git status",
+    "git diff HEAD..main -- src",
+    "git log --oneline -5",
+    "git show HEAD",
+    "ls -la src",
+    "pwd",
+];
+
+/// Building and testing run what the workspace says to run, so they ask; the rest
+/// each looks like one of the above and is something else.
+const NOT_DEFAULTS: [&str; 18] = [
+    "cargo build",
+    "cargo test",
+    "cargo clippy --all-targets",
+    "make",
+    "cmake --build build",
+    "ninja",
+    "ctest",
+    "npm test",
+    "pytest",
+    "go test ./...",
+    "git difftool",
+    "git diff --output=x",
+    "git diff --no-index a b",
+    "git show HEAD:.env",
+    "ls /etc",
+    "ls ~",
+    "ls ../x",
+    "git status; rm x",
+];
+
+#[test]
+fn reading_runs_unasked_unless_turned_off() {
+    let (ws, rules) = rules_of("defaults", "{}", "{}");
+    let rules = rules.unwrap();
+    let allows = |rules: &Permissions, line: &str| {
+        matches!(rules.judge(&run(line, ""), &ws), Some(Verdict::Allow(_)))
+    };
+    for line in DEFAULTS {
+        assert!(allows(&rules, line), "{line}");
+    }
+    for line in NOT_DEFAULTS {
+        assert!(!allows(&rules, line), "{line}");
+    }
+    let (_, off) = rules_of("defaults-off", r#"{"defaults": false}"#, "{}");
+    let off = off.unwrap();
+    assert!(!allows(&off, "git status"));
+    assert!(!off.gemini_rules("grs").contains("git"));
+}
+
+#[test]
+fn the_users_deny_and_allow_come_before_the_defaults() {
+    let user = r#"{"allow": ["make install"], "deny": ["git log*"]}"#;
+    let (ws, rules) = rules_of("defaults-user", user, "{}");
+    let rules = rules.unwrap();
+    let judge = |line: &str| rules.judge(&run(line, ""), &ws);
+    assert!(matches!(judge("make install"), Some(Verdict::Allow(_))));
+    assert!(matches!(judge("git log"), Some(Verdict::Deny(_))));
+}

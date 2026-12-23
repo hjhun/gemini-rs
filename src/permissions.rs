@@ -4,6 +4,7 @@
 //! may only deny: whoever can write to the repository must not be able to run
 //! anything without the user being asked.
 use crate::policy::{self, ToolRequest};
+use regex::Regex;
 use serde_json::{Map, Value};
 use std::fs;
 use std::io;
@@ -16,6 +17,8 @@ pub const PROJECT_FILE: &str = ".gemini-rs.json";
 pub struct Permissions {
     allow: Vec<String>,
     deny: Vec<String>,
+    /// Whether `DEFAULTS` apply.
+    defaults: bool,
     /// Set when the repository tried to allow something.
     pub ignored_allow: bool,
 }
@@ -106,6 +109,51 @@ fn literal(text: &str) -> String {
     regex
 }
 
+/// Commands that only read, and so run unasked unless the user turns this off.
+/// Each stands for itself and, with its second entry, for itself with arguments.
+/// Building and testing are not here: they run whatever the workspace says to.
+const DEFAULTS: [&str; 11] = [
+    "git status",
+    "git status *",
+    "git diff",
+    "git diff *",
+    "git log",
+    "git log *",
+    "git show",
+    "git show *",
+    "ls",
+    "ls *",
+    "pwd",
+];
+
+/// What a command of `DEFAULTS` must not hold to run unasked: it writes a file of
+/// the caller's choosing, runs a diff program, shows a secret, or goes outside
+/// the workspace. Quoting and escapes could hide any of these.
+const NOT_UNASKED: [&str; 7] = [
+    "--output",
+    r"\.env",
+    r"\.ssh",
+    "--no-index",
+    "--ext-diff",
+    "~",
+    "'",
+];
+
+/// The same, where the command as written and in gemini-cli's JSON differ: a
+/// quote, backslash or tab, an absolute path, and `..` as a part of a path.
+const NOT_UNASKED_TYPED: [&str; 3] = [r#"["\\\t]"#, r"[ =]/", r"(^|[ =/])\.\.($|[ /])"];
+/// In JSON all three of the first start with a backslash, and the command ends
+/// with a quote.
+const NOT_UNASKED_JSON: [&str; 3] = [r"\\", r"[ =]/", r#"[ =/]\.\.[ /"]"#];
+
+/// Whether a command of `DEFAULTS` may run unasked.
+fn harmless(line: &str) -> bool {
+    !NOT_UNASKED
+        .iter()
+        .chain(&NOT_UNASKED_TYPED)
+        .any(|mark| Regex::new(mark).is_ok_and(|mark| mark.is_match(line)))
+}
+
 /// Whether the shell would run exactly the one command the line reads as.
 fn single(line: &str) -> bool {
     !line.contains([
@@ -115,7 +163,13 @@ fn single(line: &str) -> bool {
 
 impl Permissions {
     pub fn load(user: &Path, workspace: &Path) -> io::Result<Self> {
-        let map = object(user, &["allow", "deny", "projects"])?;
+        let map = object(user, &["allow", "deny", "projects", "defaults"])?;
+        let defaults = match map.get("defaults") {
+            None => true,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| invalid(user, "defaults must be true or false"))?,
+        };
         let mut allow = patterns(user, &map, "allow")?;
         let mut deny = patterns(user, &map, "deny")?;
         if let Some(projects) = map.get("projects") {
@@ -136,6 +190,7 @@ impl Permissions {
         Ok(Self {
             allow,
             deny,
+            defaults,
             ignored_allow: project.contains_key("allow"),
         })
     }
@@ -159,10 +214,33 @@ impl Permissions {
         // gemini-cli also refuses a quantified group that holds a quantifier, `(?:`
         // included, so what is optional is an empty alternative instead.
         const ANY: &str = r#"([^"\\;&|<>`$()]|\\")*"#;
-        self.allow
+        let defaults: &[&str] = if self.defaults { &DEFAULTS } else { &[] };
+        // gemini-cli takes the rule with the highest priority: what the user
+        // allows, then what must still be asked, then what we allow.
+        let asked: String = if self.defaults {
+            NOT_UNASKED
+                .iter()
+                .chain(&NOT_UNASKED_JSON)
+                .map(|mark| {
+                    let regex = format!(r#"\x00"command":"[^\x00]*{mark}"#);
+                    format!(
+                        "\n[[rule]]\nmcpName = \"{server}\"\ntoolName = \"run_command\"\n\
+                         argsPattern = {}\ndecision = \"ask_user\"\npriority = 95\n\
+                         modes = [\"default\", \"autoEdit\"]\n",
+                        Value::from(regex)
+                    )
+                })
+                .collect()
+        } else {
+            String::new()
+        };
+        let allowed: String = self
+            .allow
             .iter()
-            .filter(|pattern| single(pattern))
-            .map(|pattern| {
+            .map(|pattern| (pattern.as_str(), 100))
+            .chain(defaults.iter().map(|pattern| (*pattern, 90)))
+            .filter(|(pattern, _)| single(pattern))
+            .map(|(pattern, priority)| {
                 let body: Vec<String> = pattern.split('*').map(literal).collect();
                 // The arguments as gemini-cli writes them: keys in order, each
                 // between NULs.
@@ -172,12 +250,13 @@ impl Permissions {
                 );
                 format!(
                     "\n[[rule]]\nmcpName = \"{server}\"\ntoolName = \"run_command\"\n\
-                     argsPattern = {}\ndecision = \"allow\"\npriority = 100\n\
+                     argsPattern = {}\ndecision = \"allow\"\npriority = {priority}\n\
                      modes = [\"default\", \"autoEdit\"]\n",
                     Value::from(regex)
                 )
             })
-            .collect()
+            .collect();
+        asked + &allowed
     }
 
     /// `None` leaves the decision to the user.
@@ -193,8 +272,20 @@ impl Permissions {
                 }
                 let here = policy::directory(&request.detail)
                     .is_none_or(|dir| policy::is_within(Path::new(dir), workspace));
-                let pattern = self.allow.iter().find(|p| matches(p, line))?;
-                (here && single(line)).then(|| Verdict::Allow(pattern.clone()))
+                let ours = || {
+                    let defaults = self.defaults && harmless(line);
+                    DEFAULTS
+                        .iter()
+                        .find(|p| defaults && matches(p, line))
+                        .map(|p| (*p).to_string())
+                };
+                let pattern = self
+                    .allow
+                    .iter()
+                    .find(|p| matches(p, line))
+                    .cloned()
+                    .or_else(ours)?;
+                (here && single(line)).then_some(Verdict::Allow(pattern))
             }
             "edit" | "delete" | "move" | "read" | "read_outside" => {
                 request.paths.iter().find_map(|path| {

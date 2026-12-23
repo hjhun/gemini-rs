@@ -5,7 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Once;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,7 +42,21 @@ fn signal_group(group: i32, signal: libc::c_int) {
     }
 }
 
+/// The terminal's modes from before we changed them, to be put back however we
+/// end. Set once and never freed, as a signal handler reads it.
+static TERMINAL: AtomicPtr<libc::termios> = AtomicPtr::new(std::ptr::null_mut());
+
+pub(crate) fn restore_on_termination(modes: libc::termios) {
+    TERMINAL.store(Box::into_raw(Box::new(modes)), Ordering::SeqCst);
+    pass_on_termination();
+}
+
 extern "C" fn take_agents_along(signal: libc::c_int) {
+    let modes = TERMINAL.load(Ordering::SeqCst);
+    if !modes.is_null() {
+        // SAFETY: what was stored is never freed, and tcsetattr is signal safe.
+        unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, modes) };
+    }
     for group in &GROUPS {
         let group = group.load(Ordering::SeqCst);
         if group > 0 {
@@ -78,6 +92,71 @@ fn pass_on_termination() {
             }
         }
     });
+}
+
+/// Whatever might stop to ask something is told not to: nobody can answer.
+const UNATTENDED: [(&str, &str); 6] = [
+    ("GIT_TERMINAL_PROMPT", "0"),
+    ("GIT_EDITOR", ":"),
+    ("GIT_PAGER", "cat"),
+    ("PAGER", "cat"),
+    ("DEBIAN_FRONTEND", "noninteractive"),
+    ("SSH_ASKPASS_REQUIRE", "never"),
+];
+
+/// A shell command as gemini-rs runs it: with both streams on one pipe, and in a
+/// session of its own. It so has no terminal, where reading would stop it for
+/// good, and its process group is its pid.
+pub(crate) fn shell(command: &str, directory: &Path) -> Command {
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", &format!("exec 2>&1\n{command}")])
+        .current_dir(directory)
+        .envs(UNATTENDED)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    // SAFETY: between fork and exec only an async signal safe call is made.
+    unsafe {
+        shell.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    shell
+}
+
+/// The length of `bytes` without a character still unfinished at its end.
+pub(crate) fn complete(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0xc0 != 0x80 {
+            let needed = match byte {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 1,
+            };
+            return bytes.len() - if needed > back { back } else { 0 };
+        }
+    }
+    bytes.len()
+}
+
+/// Command output as text. If its front was cut off, that may have been in the
+/// middle of a character.
+pub(crate) fn text(bytes: &[u8], cut: bool) -> String {
+    let skip = if cut {
+        bytes
+            .iter()
+            .take(3)
+            .take_while(|b| *b & 0xc0 == 0x80)
+            .count()
+    } else {
+        0
+    };
+    String::from_utf8_lossy(&bytes[skip..]).into_owned()
 }
 
 /// Keeps a process group on the list of those to stop with gemini-rs.

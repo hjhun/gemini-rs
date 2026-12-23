@@ -136,3 +136,12 @@ fn the_fake_api_can_ask_for_one_call_after_another() {
         assert!(reply.contains(expected), "{turns}: {reply}");
     }
 }
+
+#[test]
+fn a_tool_the_prompt_names_but_the_model_does_not_get_is_reported() {
+    let prompt = format!("{} use mcp_grs_read, then mcp_grs_grep.", good_prompt());
+    let found = failures(&request(&[], "", &prompt));
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("mcp_grs_grep"), "{found:?}");
+    assert!(!found[0].contains("mcp_grs_read"), "{found:?}");
+}

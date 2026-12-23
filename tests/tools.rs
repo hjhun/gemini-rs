@@ -362,3 +362,76 @@ fn a_background_command_needs_approval_and_ends_with_the_session() {
     drop(c);
     assert!(gone(&ws.join("pid")));
 }
+
+/// Without a session of its own a command could open the user's terminal, and
+/// reading there would stop it until the time limit.
+#[test]
+fn commands_run_in_a_session_of_their_own() {
+    let ws = dir("session");
+    let mut c = session(&ws, true);
+    let leader = r#"test "$(cut -d' ' -f6 /proc/$$/stat)" = $$ && echo leader"#;
+    let out = call(&mut c, "run_command", json!({"command": leader})).unwrap();
+    assert!(out.contains("leader"), "{out}");
+    background(&mut c, &format!("{leader}; sleep 30"));
+    output_with(&mut c, 1, "leader");
+}
+
+#[test]
+fn commands_are_told_not_to_ask_anything() {
+    let ws = dir("no-prompt");
+    let mut c = session(&ws, true);
+    let show = "echo $GIT_TERMINAL_PROMPT $GIT_EDITOR $GIT_PAGER $PAGER $DEBIAN_FRONTEND $SSH_ASKPASS_REQUIRE";
+    let out = call(&mut c, "run_command", json!({"command": show})).unwrap();
+    assert!(out.contains("0 : cat cat noninteractive never"), "{out}");
+}
+
+#[test]
+fn a_timeout_says_how_long_the_command_was_silent() {
+    let ws = dir("silent");
+    let mut c = session(&ws, true);
+    let args = json!({"command": "echo asked; sleep 20", "timeout_seconds": 2});
+    let out = call(&mut c, "run_command", args).unwrap();
+    assert!(out.contains("no output for the last"), "{out}");
+    assert!(out.contains("non-interactive"), "{out}");
+}
+
+#[test]
+fn long_output_is_not_cut_inside_a_character() {
+    let ws = dir("hangul");
+    let mut c = session(&ws, true);
+    let long = r"yes 가 | head -n 20000 | tr -d '\n'; printf a";
+    let out = call(&mut c, "run_command", json!({"command": long})).unwrap();
+    assert!(out.ends_with("가a"), "{}", &out[out.len() - 20..]);
+    assert!(!out.contains('\u{fffd}'), "a character was cut");
+}
+
+#[test]
+fn a_character_still_arriving_waits_for_the_next_look() {
+    let ws = dir("half");
+    let mut c = session(&ws, true);
+    background(
+        &mut c,
+        r"printf 'x\352\260'; touch half; sleep 1; printf '\200\n'; sleep 30",
+    );
+    let half = ws.join("half");
+    for _ in 0..200 {
+        if half.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let first = call(&mut c, "process_output", json!({"id": 1})).unwrap();
+    assert!(!first.contains('\u{fffd}'), "{first:?}");
+    output_with(&mut c, 1, "가");
+}
+
+#[test]
+fn a_long_korean_file_is_read_by_characters_not_bytes() {
+    let ws = dir("korean-read");
+    let line = "가".repeat(100);
+    fs::write(ws.join("k.txt"), format!("{line}\n").repeat(250)).unwrap();
+    let mut c = session(&ws, true);
+    let out = call(&mut c, "read", json!({"path": "k.txt"})).unwrap();
+    assert!(!out.contains("continue with offset"), "{}", out.len());
+}

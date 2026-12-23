@@ -1,6 +1,6 @@
 //! Starting gemini-cli so that it uses gemini-rs's tools.
 use crate::client::{Client, Ui};
-use crate::mcp::{Delegate, Endpoint};
+use crate::mcp::{self, Delegate, Endpoint};
 use crate::process::AgentProcess;
 use crate::rules;
 use crate::subagent;
@@ -67,11 +67,14 @@ fn spawn<U: Ui>(
     let endpoint = Endpoint::open()?;
     let (mut args, mut env) = (Vec::new(), Vec::new());
     let home = rules::home();
+    let mut warning = None;
     if setup.own_tools {
         let policy = endpoint.directory().join("tools.toml");
         std::fs::write(&policy, REPLACED)?;
         let prompt = endpoint.directory().join("system.md");
-        std::fs::write(&prompt, rules::system_prompt(workspace, &home, setup.rules))?;
+        let system = rules::system_prompt(workspace, &home, mcp::SERVER, setup.rules)?;
+        warning = system.warning;
+        std::fs::write(&prompt, system.text)?;
         env.push(("GEMINI_SYSTEM_MD".to_string(), prompt.display().to_string()));
         args.extend(["--policy".to_string(), policy.display().to_string()]);
         // Naming any policy replaces the user's own folder, so name that too.
@@ -82,6 +85,9 @@ fn spawn<U: Ui>(
     }
     let agent = AgentProcess::spawn_with(&setup.agent, workspace, setup.verbose, &args, &env)?;
     let mut client = Client::new(agent, ui, workspace.to_path_buf());
+    if let Some(warning) = warning {
+        client.ui.notice(&warning);
+    }
     client.interrupts = interrupts;
     client.files = setup.own_tools;
     if !setup.own_tools && setup.rules {

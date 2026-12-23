@@ -1,8 +1,17 @@
 #![cfg(unix)]
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// A command with a home of its own: gemini-rs writes to gemini-cli's settings,
+/// and the developer's are not to be touched.
+fn at_home(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env("HOME", concat!(env!("CARGO_TARGET_TMPDIR"), "/cli-home"));
+    command
+}
+
 fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+    at_home(env!("CARGO_BIN_EXE_gemini-rs"))
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -52,7 +61,7 @@ fn run_on_terminal(typed: &[(u64, &str)]) -> String {
         "{} --classic --agent-path {agent} -p go",
         env!("CARGO_BIN_EXE_gemini-rs")
     );
-    let mut child = Command::new("script")
+    let mut child = at_home("script")
         .args(["-qec", &line, "/dev/null"])
         .env("FAKE_AGENT_DELAY", "1")
         .stdin(Stdio::piped())
@@ -101,7 +110,7 @@ fn ctrl_c_cancels_the_answer_in_an_interactive_session() {
         "{} --classic --agent-path {agent}",
         env!("CARGO_BIN_EXE_gemini-rs")
     );
-    let mut child = Command::new("timeout")
+    let mut child = at_home("timeout")
         .args(["20", "script", "-qec", &line, "/dev/null"])
         .env("TERM", "xterm")
         .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
@@ -131,7 +140,7 @@ fn answering_a_approves_the_same_command_for_the_rest_of_the_run() {
         "{} --classic --agent-path {agent} -p go",
         env!("CARGO_BIN_EXE_gemini-rs")
     );
-    let mut child = Command::new("timeout")
+    let mut child = at_home("timeout")
         .args(["20", "script", "-qec", &line, "/dev/null"])
         .env("TERM", "xterm")
         .stdin(Stdio::piped())
@@ -152,7 +161,7 @@ fn a_session_whose_turn_failed_can_still_be_continued() {
     let workspace = format!("{state}/workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recording-agent.sh");
-    let out = Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+    let out = at_home(env!("CARGO_BIN_EXE_gemini-rs"))
         .args(["--agent-path", agent, "--cwd", &workspace, "-p", "fail"])
         .env("XDG_STATE_HOME", state)
         .stdin(Stdio::null())
@@ -178,7 +187,7 @@ fn an_agent_that_dies_is_restarted_on_the_same_session() {
         "{} --classic --agent-path {agent} --cwd {workspace}",
         env!("CARGO_BIN_EXE_gemini-rs")
     );
-    let mut child = Command::new("timeout")
+    let mut child = at_home("timeout")
         .args(["20", "script", "-qec", &line, "/dev/null"])
         .env("TERM", "xterm")
         .env("XDG_STATE_HOME", state)
@@ -221,7 +230,7 @@ fn wait_for(what: impl Fn() -> bool) -> bool {
 fn closing_the_terminal_takes_the_agent_along() {
     for signal in [libc::SIGHUP, libc::SIGTERM] {
         let dir = empty_dir(&format!("signal-{signal}"));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+        let mut child = at_home(env!("CARGO_BIN_EXE_gemini-rs"))
             .args(["--agent-path", LINGERING, "-p", "hi", "--cwd"])
             .arg(&dir)
             .stdin(Stdio::null())
@@ -268,7 +277,7 @@ fn calling(name: &str, tool: &str, arguments: &str) -> std::path::PathBuf {
 #[cfg(target_os = "linux")]
 fn with_tools(dir: &std::path::Path, extra: &[&str]) -> Command {
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tool-agent.sh");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gemini-rs"));
+    let mut command = at_home(env!("CARGO_BIN_EXE_gemini-rs"));
     command
         .args(["--agent-path", agent, "-p", "go", "--cwd"])
         .arg(dir)
@@ -339,6 +348,29 @@ fn the_system_prompt_leaves_room_for_gemini_to_list_the_skills() {
     assert!(prompt.contains("${AgentSkills}"), "{prompt}");
 }
 
+#[test]
+fn prompt_prints_what_the_model_is_told() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("prompt-command");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".gemini-rs")).unwrap();
+    let run = |args: &[&str]| {
+        let out = at_home(env!("CARGO_BIN_EXE_gemini-rs"))
+            .args(args)
+            .current_dir(&dir)
+            .env("HOME", &dir)
+            .env_remove("GEMINI_CLI_HOME")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    std::fs::write(dir.join(".gemini-rs/system.md"), "mine\n").unwrap();
+    assert!(run(&["prompt"]).starts_with("mine"));
+    let built_in = run(&["prompt", "--default"]);
+    assert!(built_in.contains("${rs}read"), "{built_in}");
+    assert!(built_in.contains("Working rules"), "{built_in}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn gemini_tools_keeps_the_built_in_ones() {
@@ -386,7 +418,7 @@ fn shift_tab_cycles_the_permissions_and_keeps_what_was_typed() {
         env!("CARGO_BIN_EXE_gemini-rs"),
         dir.display()
     );
-    let mut child = Command::new("timeout")
+    let mut child = at_home("timeout")
         .args(["20", "script", "-qec", &line, "/dev/null"])
         .env("TERM", "xterm")
         .env("XDG_STATE_HOME", &dir)
@@ -439,7 +471,7 @@ fn yolo_runs_without_asking_but_not_past_the_rules() {
 #[test]
 fn yolo_refuses_what_it_cannot_cover() {
     for other in ["--plan", "--parallel=x"] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gemini-rs"));
+        let mut command = at_home(env!("CARGO_BIN_EXE_gemini-rs"));
         command.args(["-y", other.split('=').next().unwrap()]);
         if let Some((_, value)) = other.split_once('=') {
             command.arg(value);

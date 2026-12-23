@@ -235,3 +235,68 @@ fn does_not_send_an_agents_md_that_points_outside_the_workspace() {
         "{sent}"
     );
 }
+
+/// A workspace with an AGENTS.md, and a home for gemini-rs's own prompt.
+fn prompting(name: &str, own: Option<&str>) -> (PathBuf, PathBuf) {
+    let root = dir(name);
+    let (workspace, home) = (root.join("ws"), root.join("home"));
+    fs::create_dir_all(home.join(".gemini-rs")).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(workspace.join("AGENTS.md"), "repository says tabs\n").unwrap();
+    if let Some(text) = own {
+        fs::write(home.join(".gemini-rs/system.md"), text).unwrap();
+    }
+    (workspace, home)
+}
+
+#[test]
+fn the_built_in_prompt_names_the_tools_as_the_model_sees_them() {
+    let (ws, home) = prompting("prompt-built-in", None);
+    let prompt = rules::system_prompt(&ws, &home, "grs", true).unwrap();
+    assert!(prompt.text.contains("mcp_grs_read"), "{}", prompt.text);
+    assert!(
+        prompt.text.contains("mcp_grs_run_command"),
+        "{}",
+        prompt.text
+    );
+    assert!(!prompt.text.contains("${rs}"), "{}", prompt.text);
+    assert!(prompt.text.contains("repository says tabs"));
+    assert!(prompt.warning.is_none());
+    // An ACP session has no such tool.
+    let session = rules::system_prompt(&ws, &home, "rs", true).unwrap();
+    assert!(!session.text.contains("read_outside"), "{}", session.text);
+}
+
+#[test]
+fn the_users_prompt_replaces_the_built_in_one_and_keeps_agents_md() {
+    let own = "mine: ${rs}read\n${AgentSkills}\n";
+    let (ws, home) = prompting("prompt-own", Some(own));
+    let prompt = rules::system_prompt(&ws, &home, "rs", true).unwrap();
+    assert!(
+        prompt.text.starts_with("mine: mcp_rs_read\n"),
+        "{}",
+        prompt.text
+    );
+    assert!(!prompt.text.contains("Working rules"), "{}", prompt.text);
+    assert!(prompt.text.contains("repository says tabs"));
+    assert!(prompt.warning.is_none());
+    let bare = rules::system_prompt(&ws, &home, "rs", false).unwrap();
+    assert!(!bare.text.contains("repository says tabs"));
+}
+
+#[test]
+fn a_prompt_without_skills_is_used_with_a_warning() {
+    let (ws, home) = prompting("prompt-no-skills", Some("mine\n"));
+    let prompt = rules::system_prompt(&ws, &home, "rs", true).unwrap();
+    assert!(prompt.warning.unwrap().contains("${AgentSkills}"));
+}
+
+#[test]
+fn an_unusable_prompt_file_is_an_error_not_the_built_in_one() {
+    let (ws, home) = prompting("prompt-empty", Some("  \n"));
+    let error = rules::system_prompt(&ws, &home, "rs", true).unwrap_err();
+    assert!(error.to_string().contains("system.md"), "{error}");
+    fs::remove_file(home.join(".gemini-rs/system.md")).unwrap();
+    fs::create_dir(home.join(".gemini-rs/system.md")).unwrap();
+    assert!(rules::system_prompt(&ws, &home, "rs", true).is_err());
+}

@@ -26,11 +26,20 @@ const CHANGING: [&str; 4] = ["edit", "delete", "move", "execute"];
 /// How much of a failed check after an edit goes back, and how long it may run.
 const DIAGNOSTICS: usize = 4000;
 const DIAGNOSE_TIME: Duration = Duration::from_secs(60);
+/// Longest a tool may take in an ACP session, where gemini-cli gives up on a
+/// call after ten minutes and there is nowhere to ask it to wait longer.
+const SESSION_CALL: Duration = Duration::from_secs(570);
 const QUIET: Duration = Duration::from_secs(90);
 /// How often the same call may be refused or fail in one turn.
 const REPEATS: u32 = 3;
 
 /// How our request for a fix after a turn begins.
+/// Sent with every prompt on gemini-cli's screen: what long conversations lose.
+const REMINDER: &str = "[gemini-rs] State only what you have read or run in this session. Before \
+    finishing, check every requirement the user gave and say what is unverified.";
+/// What gemini-cli reports as the reply when the model wrote none.
+const NO_REPLY: &str = "[no response text]";
+const EMPTY_REPLY: &str = "Your last reply was empty.";
 const CHECK_FAILED: &str = "The check run after your changes failed.";
 
 /// The turn on gemini-cli's screen, as its hooks tell of it.
@@ -49,6 +58,10 @@ pub struct Turn {
     pub id: u64,
     before: Option<Snapshot>,
     changed: bool,
+    /// Whether a tool of ours has been called in this turn.
+    used: bool,
+    /// Whether an empty reply of this turn has been asked about.
+    nudged: bool,
     attempts: u32,
     retried: bool,
     /// Whether a tool of ours has been called.
@@ -282,6 +295,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
     /// failed.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> (String, bool) {
         self.turn.called = true;
+        self.turn.used = true;
         let (transcript, interrupts) = (self.turn.transcript.clone(), self.interrupts);
         let result = turns::while_watching(transcript.as_deref(), interrupts, || match name {
             "check" => self.run_check(),
@@ -314,7 +328,16 @@ impl<T: Transport, U: Ui> Client<T, U> {
         }
         match input["hook_event_name"].as_str() {
             Some("BeforeAgent") => self.turn_begins(input["prompt"].as_str().unwrap_or_default()),
-            Some("AfterAgent") => self.turn_ends(),
+            Some("AfterAgent") => {
+                let silent =
+                    input["prompt_response"] == NO_REPLY && input["stop_hook_active"] != true;
+                if silent && self.turn.used && !self.turn.nudged {
+                    self.turn.nudged = true;
+                    return json!({"decision": "deny", "reason": format!(
+                        "{EMPTY_REPLY} Answer the user, or call the tool you need next.")});
+                }
+                self.turn_ends()
+            }
             _ => json!({}),
         }
     }
@@ -332,27 +355,34 @@ impl<T: Transport, U: Ui> Client<T, U> {
             };
             return json!({"decision": "deny", "reason": text});
         }
+        // So does our asking for the missing reply.
+        if self.turn.nudged && prompt.starts_with(EMPTY_REPLY) {
+            return json!({});
+        }
         // Our own request for a fix carries on the same turn.
         if self.turn.retried && prompt.starts_with(CHECK_FAILED) {
             return json!({});
         }
         self.turn.retried = false;
+        self.turn.used = false;
+        self.turn.nudged = false;
         self.turn.attempts = 0;
         self.turn.changed = self.turn.any_change;
         self.turn.id += 1;
         self.turn.before = snapshot::take(&self.workspace).ok();
-        let Some(dir) = &self.turn.journal else {
-            return json!({});
+        let note = self.turn.journal.as_ref().and_then(|dir| {
+            Journal {
+                dir,
+                workspace: &self.workspace,
+            }
+            .take_note()
+        });
+        let context = match note {
+            Some(note) => format!("{note}\n{REMINDER}"),
+            None => REMINDER.to_string(),
         };
-        let journal = Journal {
-            dir,
-            workspace: &self.workspace,
-        };
-        match journal.take_note() {
-            Some(note) => json!({"hookSpecificOutput": {
-                "hookEventName": "BeforeAgent", "additionalContext": note}}),
-            None => json!({}),
-        }
+        json!({"hookSpecificOutput": {
+            "hookEventName": "BeforeAgent", "additionalContext": context}})
     }
 
     fn turn_ends(&mut self) -> Value {
@@ -423,8 +453,19 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 progress.report(elapsed, output);
             }
         };
-        let check = verify::run_reporting(&command, &self.workspace, self.interrupts, &mut watch)
-            .map_err(|e| format!("the check could not run: {e}"))?;
+        let limit = if self.hosted {
+            verify::CHECK_TIME
+        } else {
+            verify::CHECK_TIME.min(SESSION_CALL)
+        };
+        let check = verify::run_reporting(
+            &command,
+            &self.workspace,
+            self.interrupts,
+            limit,
+            &mut watch,
+        )
+        .map_err(|e| format!("the check could not run: {e}"))?;
         let verdict = if check.ok { "passed" } else { "FAILED" };
         Ok(format!("{verdict}\n\n{}", check.output))
     }
@@ -500,6 +541,12 @@ impl<T: Transport, U: Ui> Client<T, U> {
                     if let Some(progress) = progress {
                         progress.report(elapsed, output);
                     }
+                };
+                // The call itself would be given up first.
+                let timeout = if self.hosted {
+                    timeout
+                } else {
+                    timeout.min(SESSION_CALL)
                 };
                 tools::run_command(&command, &directory, timeout, self.interrupts, &mut watch)?
             }

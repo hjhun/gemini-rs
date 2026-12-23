@@ -1,9 +1,8 @@
 //! Commands that keep running while the model goes on, such as a server.
-use crate::process::Tracked;
+use crate::process::{self, Tracked};
 use std::io::{self, Read};
-use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -73,13 +72,7 @@ impl Background {
                 "{MOST} background commands are running; stop one first"
             )));
         }
-        let mut child = Command::new("sh")
-            .args(["-c", &format!("exec 2>&1\n{command}")])
-            .current_dir(directory)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()?;
+        let mut child = process::shell(command, directory).spawn()?;
         let tracked = Some(Tracked::new(child.id()));
         let mut stdout = child.stdout.take().expect("stdout was piped");
         let unread = Arc::new(Mutex::new(Unread::default()));
@@ -120,13 +113,17 @@ impl Background {
             .unread
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let taken = std::mem::take(&mut *unread);
+        let mut taken = std::mem::take(&mut *unread);
+        // The rest of an unfinished character may still be on its way.
+        if status == "running" {
+            unread.bytes = taken.bytes.split_off(process::complete(&taken.bytes));
+        }
         let note = if taken.dropped {
             "(earlier output was dropped)\n"
         } else {
             ""
         };
-        let text = String::from_utf8_lossy(&taken.bytes);
+        let text = process::text(&taken.bytes, taken.dropped);
         Ok(format!("{status}\n{note}{text}"))
     }
 

@@ -113,6 +113,28 @@ pub fn judge(body: &Value, server: &str) -> Vec<Finding> {
         "the system prompt is gemini-rs's",
         "gemini-rs's system prompt was not used".into(),
     ));
+    // A name the model is told of but cannot call invites made-up calls.
+    let prefix = format!("mcp_{server}_");
+    let mut unknown: Vec<String> = prompt
+        .match_indices(&prefix)
+        .map(|(at, _)| {
+            prompt[at..]
+                .chars()
+                .take_while(|c| c.is_ascii_lowercase() || *c == '_')
+                .collect::<String>()
+        })
+        .filter(|name| !tools.contains(&name.as_str()))
+        .collect();
+    unknown.sort();
+    unknown.dedup();
+    findings.push(finding(
+        unknown.is_empty(),
+        "the prompt names only tools that are offered",
+        format!(
+            "the prompt names tools that are not offered: {}",
+            unknown.join(", ")
+        ),
+    ));
     findings.push(finding(
         prompt.contains(SKILL_MARK) && !prompt.contains("${AgentSkills}"),
         "skills are listed",
@@ -361,6 +383,28 @@ fn check(agent: &Path, name: &str, server: &str, how: &[&str]) -> io::Result<Vec
     Ok(findings)
 }
 
+/// Whether the level gemini-rs writes to the settings reaches the model.
+fn check_thinking(agent: &Path) -> io::Result<Vec<Finding>> {
+    let sandbox = Sandbox::new("thinking")?;
+    let api = FakeApi::start(PROBE)?;
+    let how = ["--headless-screen", "go", "--model", crate::thinking::MODEL];
+    finish(
+        sandbox.gemini_rs(agent, api.url(), &how)?,
+        &sandbox.0.join("log"),
+    )?;
+    let level = api
+        .requests()
+        .iter()
+        .find(|r| !declared(r).is_empty())
+        .map(|r| r["generationConfig"]["thinkingConfig"]["thinkingLevel"].clone())
+        .unwrap_or_default();
+    Ok(vec![finding(
+        level == "MEDIUM",
+        "the model is asked to think at MEDIUM",
+        format!("the model was not asked to think at MEDIUM but at {level}"),
+    )])
+}
+
 /// Whether what an allow rule covers runs unasked, and only that. Without a
 /// terminal nobody can be asked, so anything else is refused.
 fn check_rules(agent: &Path) -> io::Result<Vec<Finding>> {
@@ -374,10 +418,29 @@ fn check_rules(agent: &Path) -> io::Result<Vec<Finding>> {
     let api = FakeApi::scripted(vec![
         ("run_command", json!({"command": "touch allowed-file"})),
         ("run_command", json!({"command": "touch other-file"})),
+        // Reading here is allowed without a rule, reading elsewhere is not.
+        ("run_command", json!({"command": "ls -a"})),
+        ("run_command", json!({"command": "ls /"})),
     ])?;
     let command = sandbox.gemini_rs(agent, api.url(), &["--headless-ask", "go"])?;
     finish(command, &sandbox.0.join("log"))?;
+    // What the commands printed, as the model was told it.
+    let told = api
+        .requests()
+        .last()
+        .map(|r| r["contents"].to_string())
+        .unwrap_or_default();
     Ok(vec![
+        finding(
+            told.contains(PROBE),
+            "reading the workspace runs unasked",
+            "gemini-cli ignores the default allow rules".into(),
+        ),
+        finding(
+            !told.contains("\\nusr\\n"),
+            "reading outside it still needs you",
+            "`ls /` ran unasked: gemini-cli dropped a rule that keeps it in the workspace".into(),
+        ),
         finding(
             sandbox.workspace().join("allowed-file").exists(),
             "a command an allow rule covers runs unasked",
@@ -560,6 +623,8 @@ pub fn run(agent: &str) -> io::Result<bool> {
         println!("{name}:");
         fine &= report(check(&agent, name, server, &how)?);
     }
+    println!("thinking level:");
+    fine &= report(check_thinking(&agent)?);
     println!("allow rules:");
     fine &= report(check_rules(&agent)?);
     println!("on a terminal:");

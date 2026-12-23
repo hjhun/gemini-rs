@@ -84,6 +84,13 @@ fn starts_the_gemini_screen_with_our_tools_in_place_of_its_own() {
     }
     assert!(reply(&dir, 3).0.contains("inside"), "{out}");
     assert_eq!(fs::read_dir(dir.join("run")).unwrap().count(), 0);
+    // gemini-cli gives up on a call after ten minutes unless told otherwise.
+    let manifest = dir.join("home/.local/share/gemini-rs/extension/gemini-extension.json");
+    let manifest: Value = serde_json::from_str(&fs::read_to_string(manifest).unwrap()).unwrap();
+    assert!(
+        manifest["mcpServers"]["grs"]["timeout"].as_u64() > Some(30 * 60 * 1000),
+        "{manifest}"
+    );
     // The extension is registered once, not at every start.
     start(&dir, "", &calls);
     let links = fs::read_to_string(dir.join("home/links")).unwrap();

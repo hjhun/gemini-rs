@@ -298,13 +298,17 @@ fn read(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
     let total = content.lines().count();
     let mut out = String::new();
     let mut next = None;
+    // Counted in characters: in bytes, Korean text would get a third as far.
+    let mut shown = 0;
     for (index, line) in content.lines().enumerate().skip(offset - 1) {
-        if index + 1 >= offset.saturating_add(limit) || out.len() > LIMIT {
+        if index + 1 >= offset.saturating_add(limit) || shown > LIMIT {
             next = Some(index + 1);
             break;
         }
         let line: String = line.chars().take(LINE).collect();
-        out += &format!("{}\t{line}\n", index + 1);
+        let line = format!("{}\t{line}\n", index + 1);
+        shown += line.chars().count();
+        out += &line;
     }
     if let Some(next) = next {
         out += &format!("({total} lines in all; continue with offset={next})\n");
@@ -382,7 +386,7 @@ fn search(
                 continue;
             }
             found += 1;
-            if found > MATCHES || out.len() > LIMIT {
+            if found > MATCHES || out.chars().count() > LIMIT {
                 out += "(more matches; narrow the search)\n";
                 return Ok(out);
             }
@@ -425,7 +429,13 @@ pub fn run_command(
     let ran = verify::run_watched(command, directory, interrupts, LIMIT, timeout, watch)
         .map_err(|e| e.to_string())?;
     let status = if ran.timed_out {
-        format!("timed out after {}s and was stopped", timeout.as_secs())
+        format!(
+            "timed out after {}s and was stopped, with no output for the last {}s. If it \
+             was waiting for input, use non-interactive options; run a server or watcher \
+             in the background.",
+            timeout.as_secs(),
+            ran.quiet.as_secs()
+        )
     } else if ran.interrupted {
         "interrupted by the user".into()
     } else {

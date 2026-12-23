@@ -6,7 +6,8 @@
 
 모델의 **파일 읽기·검색·수정과 명령 실행은 gemini-rs가 직접 만든 Rust 도구**로
 처리합니다. gemini-cli의 내장 파일·명령 도구와 시스템 프롬프트는 세션마다 끄고
-바꿔 끼웁니다(사용자의 gemini 설정 파일은 바꾸지 않습니다).
+바꿔 끼웁니다. 사용자의 gemini 설정 파일에 넣는 것은
+[추론 강도](#추론-강도) 한 항목뿐입니다.
 
 ## 화면
 
@@ -48,6 +49,7 @@
   알려 주지 않으므로, **`-y`로 시작한 뒤 Ctrl-Y로 yolo를 꺼도 읽기는 계속 묻지
   않습니다.** `Ctrl-Y`로 켠 경우에는 `read_outside`를 거칩니다. `-p`와
   `--classic`에서는 `/auto`와 같습니다.
+- 입력은 gemini-rs를 거쳐 gemini에 전달됩니다([한글 입력](#한글-입력)).
 - `-c`, `--resume`, `--model`, `--plan`, `--on-edit`도 이 화면에 적용됩니다.
   `/review`, `/parallel`은 `--classic`에만 있습니다.
 - 되돌리기, 턴 뒤 검증, Esc 감지는 gemini-cli의 hook을 씁니다. hook이 꺼져 있으면
@@ -55,6 +57,64 @@
 
 `--classic`은 gemini-rs 자체의 줄 단위 화면입니다. `-p`와 `--parallel`도 이 방식으로
 동작합니다. 아래의 "승인 정책"부터 "검증"까지는 이 방식의 설명입니다.
+
+## 시스템 프롬프트
+
+gemini-rs는 내장 프롬프트(`src/system.md`와 작업 규칙 `src/rules.md`)를
+`GEMINI_SYSTEM_MD`로 gemini에 넘깁니다. `~/.gemini-rs/system.md`를 만들면 내장
+프롬프트 **전체를 그 파일이 대신합니다.** 저장소의 `AGENTS.md`는 그 뒤에도 붙습니다.
+
+```bash
+gemini-rs prompt            # 이 디렉터리에서 실제로 보내는 프롬프트
+mkdir -p ~/.gemini-rs
+gemini-rs prompt --default > ~/.gemini-rs/system.md   # 내장 프롬프트에서 편집 시작
+```
+
+- `${rs}`는 도구 이름 앞부분(`mcp_grs_` 또는 `mcp_rs_`)으로 바뀝니다. `${AgentSkills}`를
+  빼면 모델이 skill 목록을 받지 못하며, 시작할 때 알려 줍니다.
+- 파일이 비었거나 읽을 수 없으면 내장 프롬프트로 바꾸지 않고 오류를 냅니다.
+- 내장 프롬프트를 새 버전이 고쳐도 만들어 둔 파일은 그대로입니다. 기본값으로
+  돌아가려면 파일을 지우십시오.
+- `--gemini-tools`일 때는 이 파일을 쓰지 않습니다.
+
+### 새 프롬프트 비교
+
+프롬프트가 모델의 실수를 줄이는지는 실제 모델로만 알 수 있습니다. 같은 저장소에서
+아래 다섯 작업을 이전 버전과 새 버전으로 실행해 비교하십시오.
+
+| 작업 | 볼 것 |
+|---|---|
+| 버그의 원인만 물어보기 | 읽은 파일과 줄을 근거로 드는가, 추측을 추측이라고 하는가 |
+| 작은 버그 고치기 | 실패하는 테스트를 먼저 만들고, 실행한 결과만 보고하는가 |
+| 조건이 4개 이상인 요청 | 끝에서 조건을 모두 지켰는지 말하는가 |
+| 오래 걸리는 빌드 시키기 | 멈추거나 빈 답으로 끝나지 않는가 |
+| 분석만 요청하기 | 파일을 고치지 않는가 |
+
+## 추론 강도
+
+gemini-cli는 `gemini-3.8-flash`를 `HIGH`로 실행합니다. gemini-rs는 처음 실행할 때
+`~/.gemini/settings.json`의 `modelConfigs.customOverrides`에 `MEDIUM`을 한 번 넣고
+알려 줍니다. **일반 `gemini`에도 적용됩니다.**
+
+```bash
+gemini-rs --thinking low       # low, medium, high
+gemini-rs --thinking default   # gemini-rs가 넣은 항목만 지움
+```
+
+- 이 모델의 추론 설정이 이미 있으면 바꾸지 않습니다.
+- 주석이 있거나 JSON으로 읽을 수 없는 파일은 고치지 않고, 넣을 내용을 보여 줍니다.
+- 고치기 전의 파일은 `settings.json.gemini-rs.bak`에 남습니다.
+
+## 한글 입력
+
+입력기가 마지막 글자와 Enter를 한꺼번에 보내면, gemini-cli는 **마지막 글자를 빼고
+전송**하거나(kitty 키보드 방식) **줄만 바꿉니다**(그 밖의 터미널). gemini-rs는
+터미널과 gemini 사이에서 비ASCII 글자 바로 뒤의 Enter만 80ms 늦춰 이를 막습니다.
+붙여넣은 내용은 늦추지 않습니다.
+
+- 끄려면 `--no-relay`를 씁니다. `--classic`과 `-p`에는 해당하지 않습니다.
+- 한글이 `_`로 보이면 tmux에 접속한 터미널의 로캘이 UTF-8이 아닙니다.
+  `LANG`을 `C.UTF-8` 등으로 두거나 `tmux -u`로 접속하십시오.
 
 ## gemini-cli 호환성 확인
 
@@ -82,11 +142,15 @@ GitHub Actions(`compat.yml`)가 매주 0.74.1과 최신 gemini-cli에 같은 검
 |---|---|---|
 | `read`, `list`, `search`, `find_files` | 줄 번호가 있는 읽기, 정규식·glob 검색(`.gitignore` 반영) | 작업 디렉터리 안은 없음. 밖이나 `.env` 등은 질문 |
 | `edit`, `write` | 정확한 문자열 치환, 파일 생성. CRLF 줄 끝은 유지 | diff를 보고 승인 |
-| `run_command` | 셸 명령. 기본 120초, 최대 600초. `background`면 기다리지 않음 | 승인 |
+| `run_command` | 셸 명령. 기본 120초, 최대 600초. `background`면 기다리지 않음 | [자동 허용](#허용거부-규칙) 외에는 승인 |
 | `process_output`, `stop_process` | 백그라운드 명령의 새 출력 확인, 중지 | 없음 |
-| `check` | `--verify` 명령 | 없음 |
+| `check` | `--verify` 명령. 화면에서는 30분 제한 | 없음 |
 | `delegate` | 읽기 전용 서브에이전트 최대 4개 | 없음 |
 
+- 명령은 **터미널 없이** 실행합니다. 암호나 확인을 묻는 명령은 기다리지 않고 바로
+  실패하며, 편집기와 pager는 열리지 않습니다(`GIT_EDITOR`, `PAGER` 등을 지정).
+  `sudo`처럼 터미널이 꼭 필요한 일은 직접 실행하십시오.
+- 시간 제한에 걸리면 마지막 출력 뒤로 얼마나 조용했는지 모델에게 알립니다.
 - `read`는 PNG, JPEG, GIF, WebP 이미지와 PDF도 모델에게 보여 줍니다(10MB 이하).
 - 백그라운드 명령은 한 세션에 8개까지이고, 세션이 끝나면 함께 종료합니다.
 - 결과는 약 3만 자에서 자릅니다. 긴 파일은 `offset`/`limit`으로 이어 읽고, 긴 명령
@@ -162,6 +226,9 @@ cargo install --path . --locked
 | `--agent-path <p>` | 사용할 gemini 실행 파일 |
 | `-c`, `--resume <id>` | 이 디렉터리의 마지막 세션 또는 지정 세션 이어가기 |
 | `--model <id>`, `--plan` | 모델 선택, 읽기 전용 계획 모드 |
+| `--thinking <level>` | [추론 강도](#추론-강도): `low`, `medium`, `high`, `default` |
+| `--no-relay` | 입력을 gemini가 터미널에서 직접 읽음 |
+| `prompt [--default]` | [시스템 프롬프트](#시스템-프롬프트) 출력 |
 | `-y`, `--yolo` | 묻지 않고 실행. 차단 규칙은 계속 적용 |
 | `--verify <cmd>`, `--retries <n>` | 변경 후 통과해야 하는 명령과 수정 요청 횟수 |
 | `--no-rules` | gemini-rs의 작업 규칙과 `AGENTS.md`를 붙이지 않음 |
@@ -180,8 +247,8 @@ cargo install --path . --locked
 
 ## 승인 정책
 
-- `default` 모드에서는 직접 정한 `allow` 규칙과 읽기·검증용 자체 도구 외에는 자동
-  승인이 없습니다. 요청은 **차단**하거나 **사용자에게 질문**하며, 수정은
+- `default` 모드에서는 `allow` 규칙(직접 정한 것과 [기본값](#허용거부-규칙))과
+  읽기·검증용 자체 도구 외에는 자동 승인이 없습니다. 요청은 **차단**하거나 **사용자에게 질문**하며, 수정은
   diff를 보여 줍니다. 명령은 실행 디렉터리와 설명도 함께 보여 줍니다. 긴 diff는 `d`로 전부 봅니다.
 - gemini-cli에는 항상 "이번 한 번"만 승인합니다. 명령 질문에 `a`로 답하면
   같은 디렉터리의 같은 명령을 이번 실행 동안 gemini-rs가 대신 승인합니다(차단 규칙은
@@ -212,10 +279,17 @@ cargo install --path . --locked
 
 ## 허용·거부 규칙
 
-`~/.config/gemini-rs/permissions.json`에 직접 정합니다. `*`는 임의의 글자입니다.
+**묻지 않고 실행하는 기본 명령**은 읽기 전용뿐입니다: `git status`, `git diff`,
+`git log`, `git show`, `ls`, `pwd`. 빌드와 테스트는 저장소의 코드를 실행하므로
+묻습니다. 묻지 않기를 원하는 것만 아래처럼 `allow`에 넣으십시오.
+
+기본 명령도 `--output`, `--no-index`, `--ext-diff`, `.env`, `.ssh`, 따옴표,
+백슬래시, 절대 경로, `..`, `~`가 들어 있으면 묻습니다. 기본 명령까지 모두 묻게
+하려면 `"defaults": false`를 두십시오.
 
 ```json
 {
+  "defaults": true,
   "allow": ["cargo test*", "make"],
   "deny": ["*flash*", "secrets/*"],
   "projects": {
@@ -233,8 +307,9 @@ cargo install --path . --locked
 
 ## 작업 규칙
 
-gemini-rs는 자체 시스템 프롬프트(`src/system.md`)에 짧은 작업 규칙(`src/rules.md`)을
-붙여 보냅니다. 저장소에 `GEMINI.md`가 없고 `AGENTS.md`가 있으면 그 내용도 함께
+gemini-rs는 [시스템 프롬프트](#시스템-프롬프트)에 짧은 작업 규칙(`src/rules.md`)을
+붙여 보냅니다. 긴 대화를 위해 질문마다 근거와 요구사항 확인을 한 줄로 다시 알리고,
+도구를 쓴 턴이 빈 답으로 끝나면 한 번 이어서 답하게 합니다. 저장소에 `GEMINI.md`가 없고 `AGENTS.md`가 있으면 그 내용도 함께
 보냅니다(작업 디렉터리 밖을 가리키는 링크는 제외, 최대 32KB). `--gemini-tools`일
 때는 시스템 프롬프트를 바꾸지 않고 첫 질문 앞에 붙입니다.
 
