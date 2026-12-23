@@ -1,0 +1,252 @@
+#![cfg(unix)]
+use std::process::{Command, Output, Stdio};
+
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn one_shot_prompt_rejects_approvals_without_a_terminal() {
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-agent.sh");
+    let out = run(&["--agent-path", agent, "-p", "run the tests"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.contains("tool was rejected"), "{out:?}");
+}
+
+#[test]
+fn reports_an_agent_that_exits_early() {
+    let out = run(&["--agent-path", "/bin/false", "-p", "hi"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("agent closed the connection"), "{stderr}");
+}
+
+#[test]
+fn reports_a_missing_agent() {
+    let out = run(&["--agent-path", "/no/such/gemini", "-p", "hi"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("/no/such/gemini"), "{stderr}");
+}
+
+#[test]
+fn rejects_unknown_arguments() {
+    let out = run(&["--yolo"]);
+    assert_eq!(out.status.code(), Some(2));
+}
+
+/// Runs gemini-rs on a pseudo terminal, typing each line after its delay.
+#[cfg(target_os = "linux")]
+fn run_on_terminal(typed: &[(u64, &str)]) -> String {
+    use std::io::Write;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-agent.sh");
+    let line = format!(
+        "{} --agent-path {agent} -p go",
+        env!("CARGO_BIN_EXE_gemini-rs")
+    );
+    let mut child = Command::new("script")
+        .args(["-qec", &line, "/dev/null"])
+        .env("FAKE_AGENT_DELAY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (millis, text) in typed {
+        sleep(Duration::from_millis(*millis));
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn approves_an_answer_typed_at_the_prompt() {
+    let out = run_on_terminal(&[(2500, "y\n")]);
+    assert!(out.contains("tool was approved"), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ignores_input_typed_before_the_prompt_appeared() {
+    let out = run_on_terminal(&[(200, "y\n"), (2500, "n\n")]);
+    assert!(out.contains("tool was rejected"), "{out}");
+}
+
+#[test]
+fn says_which_agent_it_is_connecting_to() {
+    let out = run(&["--agent-path", "/bin/false", "-p", "hi"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("connecting to /bin/false"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ctrl_c_cancels_the_answer_in_an_interactive_session() {
+    use std::io::Write;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/hanging-agent.sh");
+    let line = format!("{} --agent-path {agent}", env!("CARGO_BIN_EXE_gemini-rs"));
+    let mut child = Command::new("timeout")
+        .args(["20", "script", "-qec", &line, "/dev/null"])
+        .env("TERM", "xterm")
+        .env("XDG_STATE_HOME", env!("CARGO_TARGET_TMPDIR"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (millis, text) in [(1500, "hang\r"), (1000, "\x03"), (1000, "/quit\r")] {
+        sleep(Duration::from_millis(millis));
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("turn stopped: cancelled"), "{out}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn answering_a_approves_the_same_command_for_the_rest_of_the_run() {
+    use std::io::Write;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/repeating-agent.sh");
+    let line = format!(
+        "{} --agent-path {agent} -p go",
+        env!("CARGO_BIN_EXE_gemini-rs")
+    );
+    let mut child = Command::new("timeout")
+        .args(["20", "script", "-qec", &line, "/dev/null"])
+        .env("TERM", "xterm")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    sleep(Duration::from_millis(1500));
+    let _ = stdin.write_all(b"a\r");
+    let out = child.wait_with_output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert!(out.contains("answers: yes90 yes91"), "{out}");
+}
+#[test]
+fn a_session_whose_turn_failed_can_still_be_continued() {
+    let state = concat!(env!("CARGO_TARGET_TMPDIR"), "/failed-turn");
+    let _ = std::fs::remove_dir_all(state);
+    let workspace = format!("{state}/workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recording-agent.sh");
+    let out = Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+        .args(["--agent-path", agent, "--cwd", &workspace, "-p", "fail"])
+        .env("XDG_STATE_HOME", state)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let sessions = std::fs::read_to_string(format!("{state}/gemini-rs/sessions.json"));
+    assert!(sessions.unwrap().contains("s9"));
+}
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_that_dies_is_restarted_on_the_same_session() {
+    use std::io::Write;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    let state = concat!(env!("CARGO_TARGET_TMPDIR"), "/restart");
+    let _ = std::fs::remove_dir_all(state);
+    let workspace = format!("{state}/workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recording-agent.sh");
+    let line = format!(
+        "{} --agent-path {agent} --cwd {workspace}",
+        env!("CARGO_BIN_EXE_gemini-rs")
+    );
+    let mut child = Command::new("timeout")
+        .args(["20", "script", "-qec", &line, "/dev/null"])
+        .env("TERM", "xterm")
+        .env("XDG_STATE_HOME", state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (millis, text) in [(1500, "die\r"), (1500, "again\r"), (1500, "/quit\r")] {
+        sleep(Duration::from_millis(millis));
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = std::fs::read_to_string(format!("{workspace}/requests.log")).unwrap();
+    let after = log.split_once("session/load").expect("resumed").1;
+    assert!(after.contains("again") && after.contains("s9"), "{log}");
+}
+#[cfg(target_os = "linux")]
+const LINGERING: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/lingering-agent.sh");
+
+#[cfg(target_os = "linux")]
+fn empty_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for(what: impl Fn() -> bool) -> bool {
+    (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        what()
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_the_terminal_takes_the_agent_along() {
+    for signal in [libc::SIGHUP, libc::SIGTERM] {
+        let dir = empty_dir(&format!("signal-{signal}"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+            .args(["--agent-path", LINGERING, "-p", "hi", "--cwd"])
+            .arg(&dir)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = dir.join("pid");
+        let read = || std::fs::read_to_string(&pid).unwrap_or_default();
+        assert!(wait_for(|| read().ends_with('\n')));
+        let agent_pid: i32 = read().trim().parse().unwrap();
+        // SAFETY: kill only takes a process id and a signal number.
+        unsafe { libc::kill(child.id() as i32, signal) };
+        child.wait().unwrap();
+        let gone = wait_for(|| !std::path::Path::new(&format!("/proc/{agent_pid}")).exists());
+        // SAFETY: as above; this is the group the test itself started.
+        unsafe { libc::kill(-agent_pid, libc::SIGKILL) };
+        assert!(gone, "the agent outlived signal {signal}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_finished_agent_is_asked_to_stop_before_it_is_killed() {
+    let dir = empty_dir("polite");
+    let process = gemini_rs::process::AgentProcess::spawn(LINGERING, &dir, false).unwrap();
+    assert!(wait_for(|| dir.join("pid").exists()));
+    // The trap has to be in place before the signal comes.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    drop(process);
+    assert!(dir.join("asked").exists());
+}

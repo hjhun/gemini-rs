@@ -1,0 +1,120 @@
+# gemini-rs
+
+공식 gemini-cli를 ACP(`gemini --acp`)로 구동하는 Rust 터미널 클라이언트입니다.
+인증과 모델 호출은 공식 CLI가 처리하며, gemini-rs는 Google 서비스에 직접
+접속하지 않습니다.
+
+## 설치
+
+- Linux, Rust 1.88 이상, git
+- ACP를 지원하는 gemini-cli (npm 0.74.1에서 확인. 스냅 0.73.0은 응답이 없었습니다)
+- 공식 `gemini`를 한 번 실행해 로그인한 상태
+  (Code Assist Enterprise는 `GOOGLE_CLOUD_PROJECT` 설정이 필요할 수 있습니다)
+
+```bash
+npm install -g @google/gemini-cli
+cargo install --path . --locked
+gemini-rs
+```
+
+## 옵션
+
+| 옵션 | 뜻 |
+|---|---|
+| `-p <text>` | 한 번 실행. 터미널이 아니면 모든 승인 요청을 거절 |
+| `--cwd <dir>` | 작업 디렉터리 |
+| `--agent-path <p>` | 사용할 gemini 실행 파일 |
+| `-c`, `--resume <id>` | 이 디렉터리의 마지막 세션 또는 지정 세션 이어가기 |
+| `--model <id>`, `--plan` | 모델 선택, 읽기 전용 계획 모드 |
+| `--verify <cmd>`, `--retries <n>` | 변경 후 통과해야 하는 명령과 수정 요청 횟수 |
+| `--no-rules` | gemini-rs의 작업 규칙과 `AGENTS.md`를 붙이지 않음 |
+| `--install-rules`, `--remove-rules` | 작업 규칙을 `~/.gemini/GEMINI.md`에 넣거나 뺌 |
+| `--no-subagents` | 모델에게 `delegate` 도구를 주지 않음 |
+| `--parallel <file>`, `--jobs <n>` | 한 줄에 한 작업씩 병렬 실행 |
+| `--verbose` | gemini의 stderr 표시 |
+
+대화 중 명령은 `/help`로 봅니다: `/model`, `/plan`, `/default`, `/verify`,
+`/usage`, `/diff`, `/undo`, `/review`, `/fix`, `/parallel`, `/quit`. 그 밖의 `/` 명령은 gemini로 전달합니다.
+줄 끝에 `\`를 붙이면 이어 쓰고, Ctrl-C는 현재 응답을 중단합니다.
+
+## 승인 정책
+
+- 자동 승인은 없습니다. 요청은 **차단**하거나 **사용자에게 질문**하며, 수정은
+  diff를 보여 줍니다. 명령은 실행 디렉터리와 설명도 함께 보여 줍니다. 긴 diff는 `d`로 전부 봅니다.
+- gemini-cli에는 항상 "이번 한 번"만 승인합니다. 명령 질문에 `a`로 답하면
+  같은 디렉터리의 같은 명령을 이번 실행 동안 gemini-rs가 대신 승인합니다(차단 규칙은
+  계속 적용됩니다).
+- 차단: force push와 원격 브랜치 삭제, `git reset --hard`, `git clean -f`,
+  광범위한 재귀 삭제, `sudo`, 장치 쓰기, 작업 디렉터리 밖이나 `.git`, `.env`,
+  `.ssh`, `.gemini` 수정.
+- 정책이 차단한 이유는 다음 질문과 함께 모델에 알려 줍니다.
+
+## 작업 규칙
+
+세션의 첫 질문 앞에 짧은 작업 규칙(`src/rules.md`)을 붙입니다. 저장소에
+`GEMINI.md`가 없고 `AGENTS.md`가 있으면 그 내용도 함께 보냅니다(작업 디렉터리
+밖을 가리키는 링크는 제외, 최대 32KB).
+
+첫 질문에 붙인 규칙은 대화가 길어져 압축되면 흐려질 수 있습니다.
+`gemini-rs --install-rules`를 실행하면 `~/.gemini/GEMINI.md`의 표시된 구역에 규칙을
+넣어 **시스템 지시**가 되게 하고, 이후에는 첫 질문에 붙이지 않습니다. 기존 내용은
+그대로 두며, **일반 `gemini`도 이 규칙을 읽습니다.** `--remove-rules`로 되돌립니다.
+
+## 서브에이전트
+
+모델은 `delegate` 도구로 서로 독립된 조사를 최대 4개까지 병렬 세션에 맡길 수
+있습니다. 각 세션은 새 컨텍스트에서 읽기만 하고(plan 모드, 승인 요청은 모두 거절)
+결과만 돌려주므로 승인 없이 실행합니다. gemini-rs가 MCP 서버(`gemini-rs mcp`)로
+제공합니다. gemini-cli에도 내장 `invoke_agent`가 있으니, 필요 없으면
+`--no-subagents`로 끄십시오. 세션마다 모델 사용량이 따로 듭니다.
+
+## 멈춤과 복구
+
+- 한 턴에서 같은 호출이 3번 연속 거절되거나 실패하면 턴을 취소합니다.
+- 대화 중 gemini가 종료되면 다시 실행해 같은 세션을 이어갑니다. 중단된 요청은
+  다시 보내지 않습니다.
+
+## 되돌리기와 리뷰
+
+git 저장소에서는 턴 전후의 파일 상태를 기록합니다. `/diff`로 보고 `/undo`로
+되돌립니다. 그 뒤에 파일이 바뀌었으면 되돌리지 않습니다. `.gitignore`에 있는
+파일, 커밋, 저장소 밖의 변화는 되돌릴 수 없습니다.
+
+`/review [중점]`는 대화를 모르는 새 세션이 커밋하지 않은 변경을 읽기 전용으로
+검토합니다(`.env`, `.ssh`, `.gemini` 파일의 차이는 보내지 않습니다). `/fix`는 그 결과를 현재 세션에 보내 확인하고 고치게 합니다.
+
+## 검증
+
+`--verify`나 `/verify`로 지정한 명령은 파일 수정이나 명령 실행이 있었던 턴 뒤에
+실행합니다. 실패하면 출력을 gemini에 돌려주고 다시 수정하게 합니다. 이 명령은
+저장소 설정에서 읽지 않으며 승인 없이 실행되므로, 에이전트가 고친 빌드 스크립트도
+그대로 실행된다는 점에 주의하십시오.
+
+## 병렬 작업
+
+작업마다 `HEAD`에서 새 브랜치 `gemini-rs/*`와 git worktree
+(`~/.local/state/gemini-rs/worktrees/`)를 만들고 별도 gemini를 실행합니다.
+커밋하지 않은 변경은 포함되지 않습니다. 바뀐 것이 없으면 정리하고, 있으면 남깁니다.
+자동 병합은 하지 않습니다.
+
+```bash
+git -C <worktree> status            # 확인
+git worktree remove --force <worktree> && git branch -D <branch>   # 버리기
+```
+
+## 한계: 보안 경계가 아닙니다
+
+- gemini-cli가 **승인을 요청한 호출만** 검사합니다. 읽기 도구, gemini가 안전하다고
+  보는 명령(예: `true`), gemini 설정에서 이미 허용한 도구는 묻지 않고 실행됩니다.
+- 명령 검사는 실수 방지 수준입니다. 스크립트 안의 동작은 알 수 없습니다.
+- 셸 명령이 작업 디렉터리 밖에 쓰는 것은 차단하지 않습니다.
+- gemini-rs를 `kill -9`로 죽이면 gemini와 `delegate` 서버가 남을 수 있습니다.
+  터미널 닫기와 일반 `kill`은 함께 종료합니다.
+- 격리가 필요하면 gemini-cli의 `security.toolSandboxing`이나 컨테이너를 쓰십시오.
+
+## 개발
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
