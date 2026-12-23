@@ -105,6 +105,19 @@ pub fn remove(home: &Path) -> io::Result<PathBuf> {
     Ok(file)
 }
 
+/// The system prompt for a session that uses gemini-rs's tools.
+pub fn system_prompt(workspace: &Path, home: &Path, rules: bool) -> String {
+    let mut text = include_str!("system.md").to_string();
+    if rules {
+        // Installed rules arrive with gemini-cli's memory.
+        if let Some(rules) = guidance(workspace, home) {
+            text += "\n";
+            text += &rules;
+        }
+    }
+    text
+}
+
 /// What a session still has to be told with its first prompt.
 pub fn guidance(workspace: &Path, home: &Path) -> Option<String> {
     if !installed(home) {

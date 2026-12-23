@@ -1,0 +1,468 @@
+//! gemini-rs's own file and command tools. gemini-cli runs the model; what the
+//! model does to the machine happens here.
+use crate::policy::{self, FileDiff, ToolRequest};
+use crate::verify;
+use regex::Regex;
+use serde_json::{Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+/// Most text one result brings back into the context.
+pub const LIMIT: usize = 30_000;
+const LINES: usize = 2000;
+const LINE: usize = 2000;
+const MATCHES: usize = 200;
+const LARGEST: u64 = 10 * 1024 * 1024;
+const TIMEOUT: u64 = 120;
+const LONGEST: u64 = 600;
+
+pub enum Job {
+    Read {
+        path: PathBuf,
+        offset: usize,
+        limit: usize,
+    },
+    List(PathBuf),
+    Search {
+        root: PathBuf,
+        pattern: Regex,
+        glob: Option<String>,
+    },
+    Find {
+        root: PathBuf,
+        glob: String,
+    },
+    Write {
+        path: PathBuf,
+        content: String,
+    },
+    Run {
+        command: String,
+        directory: PathBuf,
+        timeout: Duration,
+    },
+}
+
+/// What a call would do, described for the policy and the user.
+pub struct Call {
+    pub request: ToolRequest,
+    pub job: Job,
+}
+
+fn text(args: &Value, name: &str) -> Result<String, String> {
+    args[name]
+        .as_str()
+        .map(String::from)
+        .ok_or_else(|| format!("{name} must be a string"))
+}
+
+fn number(args: &Value, name: &str, or: u64) -> u64 {
+    args[name].as_u64().unwrap_or(or)
+}
+
+fn request(kind: &str, title: String, path: &Path) -> ToolRequest {
+    ToolRequest {
+        kind: kind.into(),
+        title,
+        paths: vec![path.to_path_buf()],
+        ..ToolRequest::default()
+    }
+}
+
+/// The content to change, or why it cannot be read.
+fn current(path: &Path) -> Result<String, String> {
+    match fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err("not a regular file".into()),
+        Ok(meta) if meta.len() > LARGEST => return Err("the file is too large".into()),
+        _ => {}
+    }
+    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if content.contains('\0') {
+        return Err("the file is binary".into());
+    }
+    Ok(content)
+}
+
+fn write_call(shown: &str, path: PathBuf, old: String, new: String) -> Call {
+    let mut request = request("edit", format!("edit {shown}"), &path);
+    request.diffs.push(FileDiff {
+        path: path.clone(),
+        old,
+        new: new.clone(),
+    });
+    Call {
+        request,
+        job: Job::Write { path, content: new },
+    }
+}
+
+pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, String> {
+    let shown = args["path"].as_str().unwrap_or(".").to_string();
+    let path = workspace.join(&shown);
+    let read = |title: &str, job| {
+        Ok(Call {
+            request: request("read", format!("{title} {shown}"), &path),
+            job,
+        })
+    };
+    match name {
+        "read" => {
+            text(args, "path")?;
+            let job = Job::Read {
+                path: path.clone(),
+                offset: number(args, "offset", 1).max(1) as usize,
+                limit: number(args, "limit", LINES as u64) as usize,
+            };
+            read("read", job)
+        }
+        "list" => read("list", Job::List(path.clone())),
+        "search" => {
+            let pattern = Regex::new(&text(args, "pattern")?).map_err(|e| e.to_string())?;
+            let job = Job::Search {
+                root: path.clone(),
+                pattern,
+                glob: args["glob"].as_str().map(String::from),
+            };
+            read("search", job)
+        }
+        "find_files" => {
+            let job = Job::Find {
+                root: path.clone(),
+                glob: text(args, "pattern")?,
+            };
+            read("find files in", job)
+        }
+        "write" => {
+            text(args, "path")?;
+            let content = text(args, "content")?;
+            let old = if path.exists() {
+                current(&path)?
+            } else {
+                String::new()
+            };
+            Ok(write_call(&shown, path, old, content))
+        }
+        "edit" => {
+            text(args, "path")?;
+            let (from, to) = (text(args, "old_string")?, text(args, "new_string")?);
+            let old = current(&path)?;
+            let found = if from.is_empty() {
+                0
+            } else {
+                old.matches(&from).count()
+            };
+            let all = args["replace_all"].as_bool().unwrap_or(false);
+            match found {
+                0 => Err("old_string was not found; read the file again".into()),
+                n if n > 1 && !all => Err(format!(
+                    "old_string occurs {n} times; include more lines or set replace_all"
+                )),
+                _ => {
+                    let new = old.replace(&from, &to);
+                    Ok(write_call(&shown, path, old, new))
+                }
+            }
+        }
+        "run_command" => {
+            let command = text(args, "command")?;
+            let inside = args["directory"].as_str();
+            let directory = workspace.join(inside.unwrap_or("."));
+            if !directory.is_dir() {
+                return Err(format!("no such directory: {}", directory.display()));
+            }
+            let seconds = number(args, "timeout_seconds", TIMEOUT).clamp(1, LONGEST);
+            let detail = inside.map_or(String::new(), |d| format!("[in {d}]"));
+            Ok(Call {
+                request: ToolRequest {
+                    kind: "execute".into(),
+                    title: command.clone(),
+                    detail,
+                    ..ToolRequest::default()
+                },
+                job: Job::Run {
+                    command,
+                    directory,
+                    timeout: Duration::from_secs(seconds),
+                },
+            })
+        }
+        _ => Err(format!("unknown tool: {name}")),
+    }
+}
+
+/// Cuts at a character boundary and says so.
+pub fn cut(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(LIMIT) {
+        text.truncate(end);
+        text.push_str("\n(cut off here)");
+    }
+    text
+}
+
+fn read(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
+    let content = current(path)?;
+    let total = content.lines().count();
+    let mut out = String::new();
+    let mut next = None;
+    for (index, line) in content.lines().enumerate().skip(offset - 1) {
+        if index + 1 >= offset.saturating_add(limit) || out.len() > LIMIT {
+            next = Some(index + 1);
+            break;
+        }
+        let line: String = line.chars().take(LINE).collect();
+        out += &format!("{}\t{line}\n", index + 1);
+    }
+    if let Some(next) = next {
+        out += &format!("({total} lines in all; continue with offset={next})\n");
+    }
+    Ok(out)
+}
+
+fn list(path: &Path) -> Result<String, String> {
+    let mut names: Vec<String> = fs::read_dir(path)
+        .map_err(|e| e.to_string())?
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() {
+                format!("{name}/")
+            } else {
+                name
+            }
+        })
+        .collect();
+    names.sort();
+    Ok(cut(names.join("\n")))
+}
+
+/// Every file under `root` that is neither ignored by git nor hidden from the
+/// model, with the name to show for it.
+fn files<'a>(
+    root: &Path,
+    workspace: &'a Path,
+    hidden: &'a dyn Fn(&Path) -> bool,
+) -> impl Iterator<Item = (PathBuf, String)> + 'a {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .sort_by_file_name(Ord::cmp)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter_map(move |entry| {
+            let path = entry.into_path();
+            let shown = path.strip_prefix(workspace).unwrap_or(&path);
+            let name = shown.display().to_string();
+            (!hidden(shown)).then_some((path, name))
+        })
+}
+
+fn matcher(root: &Path, glob: &str) -> Result<ignore::overrides::Override, String> {
+    let mut builder = ignore::overrides::OverrideBuilder::new(root);
+    builder.add(glob).map_err(|e| e.to_string())?;
+    builder.build().map_err(|e| e.to_string())
+}
+
+fn search(
+    root: &Path,
+    pattern: &Regex,
+    glob: Option<&str>,
+    workspace: &Path,
+    hidden: &dyn Fn(&Path) -> bool,
+) -> Result<String, String> {
+    let glob = glob.map(|g| matcher(root, g)).transpose()?;
+    let (mut out, mut found) = (String::new(), 0);
+    for (path, name) in files(root, workspace, hidden) {
+        if glob
+            .as_ref()
+            .is_some_and(|g| !g.matched(&path, false).is_whitelist())
+        {
+            continue;
+        }
+        let Ok(content) = current(&path) else {
+            continue;
+        };
+        for (number, line) in content.lines().enumerate() {
+            if !pattern.is_match(line) {
+                continue;
+            }
+            found += 1;
+            if found > MATCHES || out.len() > LIMIT {
+                out += "(more matches; narrow the search)\n";
+                return Ok(out);
+            }
+            let line: String = line.chars().take(300).collect();
+            out += &format!("{name}:{}: {line}\n", number + 1);
+        }
+    }
+    if out.is_empty() {
+        out = "no matches".into();
+    }
+    Ok(out)
+}
+
+fn find(
+    root: &Path,
+    glob: &str,
+    workspace: &Path,
+    hidden: &dyn Fn(&Path) -> bool,
+) -> Result<String, String> {
+    let glob = matcher(root, glob)?;
+    let names: Vec<String> = files(root, workspace, hidden)
+        .filter(|(path, _)| glob.matched(path, false).is_whitelist())
+        .map(|(_, name)| name)
+        .take(1000)
+        .collect();
+    if names.is_empty() {
+        return Ok("no files".into());
+    }
+    Ok(cut(names.join("\n")))
+}
+
+fn run_command(
+    command: &str,
+    directory: &Path,
+    timeout: Duration,
+    interrupts: &AtomicUsize,
+) -> Result<String, String> {
+    let ran = verify::run_limited(command, directory, interrupts, LIMIT, timeout)
+        .map_err(|e| e.to_string())?;
+    let status = if ran.timed_out {
+        format!("timed out after {}s and was stopped", timeout.as_secs())
+    } else if ran.interrupted {
+        "interrupted by the user".into()
+    } else {
+        match ran.code {
+            Some(code) => format!("exit status {code}"),
+            None => "stopped by a signal".into(),
+        }
+    };
+    Ok(format!("{status}\n{}", ran.output))
+}
+
+/// Does what was prepared. `hidden` says which workspace files searches must
+/// not look into.
+pub fn run(
+    job: Job,
+    workspace: &Path,
+    hidden: &dyn Fn(&Path) -> bool,
+    interrupts: &AtomicUsize,
+) -> Result<String, String> {
+    match job {
+        Job::Read {
+            path,
+            offset,
+            limit,
+        } => read(&path, offset, limit),
+        Job::List(path) => list(&path),
+        Job::Search {
+            root,
+            pattern,
+            glob,
+        } => search(&root, &pattern, glob.as_deref(), workspace, hidden),
+        Job::Find { root, glob } => find(&root, &glob, workspace, hidden),
+        Job::Write { path, content } => {
+            let parent = path.parent().unwrap_or(workspace);
+            fs::create_dir_all(parent)
+                .and_then(|()| fs::write(&path, content))
+                .map_err(|e| e.to_string())?;
+            let shown = policy::relative(&path, workspace).unwrap_or(path);
+            Ok(format!("wrote {}", shown.display()))
+        }
+        Job::Run {
+            command,
+            directory,
+            timeout,
+        } => run_command(&command, &directory, timeout, interrupts),
+    }
+}
+
+fn tool(name: &str, description: &str, required: &[&str], properties: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": properties, "required": required},
+    })
+}
+
+/// The tools offered to the model. `files` adds gemini-rs's own file and
+/// command tools, `delegate` the subagents.
+pub fn definitions(files: bool, delegate: bool) -> Vec<Value> {
+    let path = json!({"type": "string", "description": "Relative to the workspace"});
+    let word = json!({"type": "string"});
+    let count = json!({"type": "integer"});
+    let mut tools = Vec::new();
+    if files {
+        tools.extend([
+            tool(
+                "read",
+                "Read a text file with line numbers. Long files come in parts: pass \
+                 offset (first line) and limit (number of lines) for the rest.",
+                &["path"],
+                json!({"path": path, "offset": count, "limit": count}),
+            ),
+            tool(
+                "list",
+                "List one directory; names ending in / are directories.",
+                &[],
+                json!({"path": path}),
+            ),
+            tool(
+                "search",
+                "Search file contents with a regular expression, skipping what git \
+                 ignores. Gives path:line: text. Narrow it with path or glob.",
+                &["pattern"],
+                json!({"pattern": word, "path": path, "glob": word}),
+            ),
+            tool(
+                "find_files",
+                "Find files by glob, such as *.rs or src/**/test_*.",
+                &["pattern"],
+                json!({"pattern": word, "path": path}),
+            ),
+            tool(
+                "edit",
+                "Replace an exact piece of a file. old_string must occur once, \
+                 whitespace included, unless replace_all is set. Read the file first.",
+                &["path", "old_string", "new_string"],
+                json!({"path": path, "old_string": word, "new_string": word,
+                       "replace_all": {"type": "boolean"}}),
+            ),
+            tool(
+                "write",
+                "Create a file or replace its whole content. Prefer edit for changes.",
+                &["path", "content"],
+                json!({"path": path, "content": word}),
+            ),
+            tool(
+                "run_command",
+                "Run a shell command and get its exit status and output. It cannot \
+                 be interactive. The default time limit is 120 seconds.",
+                &["command"],
+                json!({"command": word, "directory": path, "timeout_seconds": count}),
+            ),
+        ]);
+    }
+    tools.push(tool(
+        "check",
+        "Run the user's verification command (build or tests) and return whether \
+         it passed and the end of its output. Call it after changing code.",
+        &[],
+        json!({}),
+    ));
+    if delegate {
+        tools.push(tool(
+            "delegate",
+            "Hand up to 4 independent investigations to subagents that run in \
+             parallel with fresh contexts. They can read and search but change \
+             nothing, and return only findings. A subagent sees nothing of this \
+             conversation, so each task must say all it needs.",
+            &["tasks"],
+            json!({"tasks": {"type": "array", "items": word, "minItems": 1, "maxItems": 4}}),
+        ));
+    }
+    tools
+}

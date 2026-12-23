@@ -39,6 +39,7 @@ fn runs_each_task_in_its_own_worktree_and_keeps_only_changed_ones() {
         rules: true,
         model: None,
         plan: false,
+        own_tools: false,
         permissions: Default::default(),
         root,
     };
@@ -77,6 +78,7 @@ fn refuses_a_directory_that_is_not_a_repository() {
         rules: true,
         model: None,
         plan: false,
+        own_tools: false,
         permissions: Default::default(),
         root: dir.join("trees"),
     };

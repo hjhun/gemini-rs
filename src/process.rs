@@ -113,8 +113,20 @@ pub struct AgentProcess {
 
 impl AgentProcess {
     pub fn spawn(program: &str, workspace: &Path, verbose: bool) -> io::Result<Self> {
+        Self::spawn_with(program, workspace, verbose, &[], &[])
+    }
+
+    pub fn spawn_with(
+        program: &str,
+        workspace: &Path,
+        verbose: bool,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> io::Result<Self> {
         let mut child = Command::new(program)
             .arg("--acp")
+            .args(args)
+            .envs(env.iter().map(|(name, value)| (name, value)))
             .current_dir(workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

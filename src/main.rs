@@ -1,11 +1,12 @@
-use gemini_rs::client::{Access, Client, McpServer};
+use gemini_rs::client::{Access, Client};
 use gemini_rs::commands::{self, Command};
 use gemini_rs::parallel::{self, Parallel};
 use gemini_rs::permissions::{self, Permissions};
 use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
 use gemini_rs::rules;
+use gemini_rs::session::{self, Setup};
 use gemini_rs::ui::{TerminalUi, sanitize};
-use gemini_rs::{mcp, snapshot, state, subagent, verify};
+use gemini_rs::{mcp, snapshot, state, verify};
 use rustyline::error::ReadlineError;
 use rustyline::{
     Cmd, ConditionalEventHandler, DefaultEditor, Event, EventContext, EventHandler, KeyCode,
@@ -29,6 +30,8 @@ const USAGE: &str = "usage: gemini-rs [options]
       --retries <n>      fixes to ask for when it fails (default: 3)
       --no-rules         do not add gemini-rs's working rules
       --no-subagents     do not give the model the delegate tool
+      --gemini-tools     keep gemini-cli's own tools and system prompt
+      --on-edit <cmd>    run after each edit; the model sees a failure at once
       --install-rules    add the rules to ~/.gemini/GEMINI.md, so that they are
                          part of the system instruction (plain gemini too)
       --remove-rules     take them out again
@@ -68,8 +71,8 @@ struct Options {
     parallel: Option<PathBuf>,
     jobs: usize,
     verbose: bool,
-    /// Where the MCP server finds the check command of the session it serves.
-    check_file: Option<PathBuf>,
+    own_tools: bool,
+    on_edit: Option<String>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
@@ -88,7 +91,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         parallel: None,
         jobs: 3,
         verbose: false,
-        check_file: None,
+        own_tools: true,
+        on_edit: None,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -118,7 +122,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--parallel" => options.parallel = Some(value()?.into()),
             "--jobs" => options.jobs = number(value()?)? as usize,
             "--verbose" => options.verbose = true,
-            "--check-file" => options.check_file = Some(value()?.into()),
+            "--gemini-tools" => options.own_tools = false,
+            "--on-edit" => options.on_edit = Some(value()?),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(None);
@@ -135,71 +140,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
 
 type Session = Client<AgentProcess, TerminalUi>;
 
-/// Environment the MCP server needs to start subagents. gemini-cli strips
-/// secrets from what MCP servers inherit, so these are handed over by name.
-const PASSED_ON: [&str; 14] = [
-    "GEMINI_CLI_HOME",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_PROJECT",
-    "GOOGLE_CLOUD_LOCATION",
-    "GOOGLE_GENAI_USE_VERTEXAI",
-    "GOOGLE_GEMINI_BASE_URL",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "https_proxy",
-    "NODE_EXTRA_CA_CERTS",
-    "XDG_STATE_HOME",
-];
-
-fn delegate_server(options: &Options, workspace: &Path) -> io::Result<McpServer> {
-    let text = |path: &Path| path.display().to_string();
-    let mut args = vec!["mcp".to_string(), "--cwd".into(), text(workspace)];
-    args.extend(["--agent-path".into(), options.agent.clone()]);
-    if let Some(model) = &options.model {
-        args.extend(["--model".into(), model.clone()]);
-    }
-    args.extend(["--check-file".into(), text(&check_file())]);
-    if !options.subagents {
-        args.push("--no-subagents".into());
-    }
-    let env = PASSED_ON
-        .iter()
-        .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
-        .collect();
-    Ok(McpServer {
-        // Unlike any server in the user's settings, so only ours is trusted.
-        name: format!("gemini-rs-{}", std::process::id()),
-        command: text(&std::env::current_exe()?),
-        args,
-        env,
-    })
-}
-
-/// Removes the check file however the run ends.
-struct CheckFile;
-
-impl Drop for CheckFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(check_file());
-    }
-}
-
-fn check_file() -> PathBuf {
-    state::dir().join(format!("check-{}", std::process::id()))
-}
-
-/// Tells the MCP server which command `check` runs from now on.
-fn set_check(command: Option<&str>) {
-    let written = std::fs::create_dir_all(state::dir())
-        .and_then(|()| std::fs::write(check_file(), command.unwrap_or_default()));
-    if let Err(e) = written {
-        eprintln!("gemini-rs: the model cannot run the check itself: {e}");
-    }
-}
-
 fn permissions(workspace: &Path) -> io::Result<Permissions> {
     let rules = Permissions::load(&permissions::user_file(), workspace)?;
     if rules.ignored_allow {
@@ -211,64 +151,32 @@ fn permissions(workspace: &Path) -> io::Result<Permissions> {
     Ok(rules)
 }
 
-/// The MCP server side of our tools.
-fn serve(options: &Options, workspace: &Path) -> io::Result<()> {
-    let work = |tasks: &[String]| {
-        std::thread::scope(|scope| {
-            let running: Vec<_> = tasks
-                .iter()
-                .map(|task| {
-                    scope.spawn(move || {
-                        let model = options.model.as_deref();
-                        subagent::ask(&options.agent, workspace, model, task, &INTERRUPTS)
-                    })
-                })
-                .collect();
-            running
-                .into_iter()
-                .map(|r| {
-                    r.join()
-                        .unwrap_or_else(|_| Err(io::Error::other("subagent panicked")))
-                })
-                .collect()
-        })
-    };
-    let input = io::BufReader::new(io::stdin());
-    let check = || {
-        let command = match &options.check_file {
-            Some(file) => std::fs::read_to_string(file).unwrap_or_default(),
-            None => String::new(),
-        };
-        match command.trim() {
-            "" => Ok(None),
-            command => verify::run(command, workspace, &INTERRUPTS).map(Some),
-        }
-    };
-    let tools = mcp::Tools {
-        delegate: options.subagents.then_some(&work),
-        check: &check,
-    };
-    mcp::serve(input, io::stdout().lock(), &INTERRUPTS, &tools)
+fn setup(options: &Options, model: Option<String>) -> Setup {
+    Setup {
+        agent: options.agent.clone(),
+        verbose: options.verbose,
+        own_tools: options.own_tools,
+        rules: options.rules,
+        delegate: options.subagents,
+        model,
+    }
 }
 
 /// `restart` is the session to come back to after losing the agent.
 fn connect(options: &Options, workspace: &Path, restart: Option<&str>) -> io::Result<Session> {
     let restarting = restart.is_some();
-    let agent = AgentProcess::spawn(&options.agent, workspace, options.verbose)?;
-    let mut client = Client::new(agent, TerminalUi::default(), workspace.to_path_buf());
-    client.interrupts = &INTERRUPTS;
-    if options.rules {
-        client.preamble = rules::guidance(workspace, &rules::home());
-    }
-    client.permissions = permissions(workspace)?;
-    client.mcp = Some(delegate_server(options, workspace)?);
     eprintln!("gemini-rs: connecting to {} ...", options.agent);
-    client.start().map_err(|e| {
+    let setup = setup(options, None);
+    let opened = session::open(&setup, workspace, TerminalUi::default, &INTERRUPTS);
+    let mut client = opened.map_err(|e| {
         let hint = "common causes: not signed in (run the official `gemini` once), \
                     an invalid gemini settings file, or a gemini build whose ACP mode \
                     does not answer (try another with --agent-path)";
         io::Error::new(e.kind(), format!("{e}\n{hint}"))
     })?;
+    client.permissions = permissions(workspace)?;
+    client.check = options.verify.clone();
+    client.on_edit = options.on_edit.clone();
     let resume = match restart.or(options.resume.as_deref()) {
         Some(id) => Some(id.to_string()),
         None if options.continue_last => Some(
@@ -365,6 +273,7 @@ fn parallel(
         rules: options.rules,
         model,
         plan,
+        own_tools: options.own_tools,
         permissions: permissions(workspace)?,
         root: state::dir().join("worktrees"),
     })?;
@@ -445,14 +354,12 @@ fn review(
     process::catch_interrupts();
     INTERRUPTS.store(0, Ordering::SeqCst);
     eprintln!("gemini-rs: reviewing in a separate session ...");
-    let agent = AgentProcess::spawn(&options.agent, workspace, options.verbose)?;
-    let mut reviewer = Client::new(agent, TerminalUi::reviewer(), workspace.to_path_buf());
-    reviewer.interrupts = &INTERRUPTS;
-    reviewer.start()?;
+    let setup = Setup {
+        delegate: false,
+        ..setup(options, model.map(String::from))
+    };
+    let mut reviewer = session::open(&setup, workspace, TerminalUi::reviewer, &INTERRUPTS)?;
     reviewer.set_mode("plan")?;
-    if let Some(model) = model {
-        reviewer.set_model(model)?;
-    }
     let focus = focus.map_or(String::new(), |f| {
         format!("Pay particular attention to: {f}\n")
     });
@@ -576,6 +483,7 @@ fn reconnect(options: &Options, client: &mut Session) -> io::Result<()> {
     }
     new.set_access(client.info.access)?;
     new.info.changes = client.info.changes;
+    new.check = client.check.clone();
     new.notes = std::mem::take(&mut client.notes);
     new.notes.push(
         "The agent stopped unexpectedly and was restarted. Your last actions may be \
@@ -642,7 +550,6 @@ fn repl(options: &Options, client: &mut Session) -> io::Result<()> {
             }
             Command::Verify(command) => {
                 check = command;
-                set_check(check.as_deref());
                 eprintln!("verify: {}", check.as_deref().unwrap_or("off"));
                 Ok(())
             }
@@ -752,8 +659,6 @@ fn run(options: Options) -> io::Result<bool> {
         let model = options.model.clone();
         return parallel(&options, &workspace, &file, check, model, options.plan);
     }
-    let _check = CheckFile;
-    set_check(options.verify.as_deref());
     let mut client = connect(&options, &workspace, None)?;
     if let Some(prompt) = &options.prompt {
         return turn(
@@ -768,7 +673,14 @@ fn run(options: Options) -> io::Result<bool> {
 
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
-    let mcp = args.next_if(|a| a == "mcp").is_some();
+    // Started by gemini-cli to reach our tools.
+    if args.next_if(|a| a == "mcp-proxy").is_some() {
+        let socket = args.next().unwrap_or_default();
+        return match mcp::proxy(Path::new(&socket)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     let options = match parse(args) {
         Ok(Some(options)) => options,
         Ok(None) => return ExitCode::SUCCESS,
@@ -777,16 +689,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let done = if mcp {
-        options
-            .cwd
-            .canonicalize()
-            .and_then(|workspace| serve(&options, &workspace))
-            .map(|()| true)
-    } else {
-        run(options)
-    };
-    match done {
+    match run(options) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {

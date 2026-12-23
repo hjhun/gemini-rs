@@ -1,10 +1,10 @@
 #![cfg(unix)]
 //! Rules installation, delegation to subagents and the guards of a turn.
-use gemini_rs::client::{Access, Client, McpServer, Transport, Ui};
+use gemini_rs::client::{Access, Client, Transport, Ui};
 use gemini_rs::permissions::{Permissions, Verdict};
 use gemini_rs::policy::ToolRequest;
-use gemini_rs::verify::Check;
-use gemini_rs::{mcp, rules, subagent};
+use gemini_rs::session::Setup;
+use gemini_rs::{mcp, rules, subagent, tools};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::fs;
@@ -51,59 +51,54 @@ fn a_half_removed_block_is_left_for_the_user() {
     assert_eq!(fs::read_to_string(&memory).unwrap(), damaged);
 }
 
-fn serve(requests: &[Value]) -> Vec<Value> {
-    serve_with(requests, Some("make"))
+fn answer(request: Value) -> Option<Value> {
+    let tools = tools::definitions(false, true);
+    mcp::answer(&request, &tools, |name, args| {
+        (format!("{name} {args}"), false)
+    })
 }
 
-fn serve_with(requests: &[Value], command: Option<&'static str>) -> Vec<Value> {
-    static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
-    let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
-    let mut output = Vec::new();
-    let work = |tasks: &[String]| tasks.iter().map(|t| Ok(format!("did {t}"))).collect();
-    let check = move || {
-        Ok(command.map(|command| Check {
-            ok: false,
-            output: format!("{command}: undefined reference"),
-        }))
-    };
-    let tools = mcp::Tools {
-        delegate: Some(&work),
-        check: &check,
-    };
-    mcp::serve(io::Cursor::new(input), &mut output, &INTERRUPTS, &tools).unwrap();
-    String::from_utf8(output)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+fn call(name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+           "params": {"name": name, "arguments": arguments}})
 }
 
 #[test]
-fn the_mcp_server_offers_delegate_and_runs_it() {
-    let out = serve(&[
-        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-               "params": {"protocolVersion": "2025-06-18"}}),
-        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-               "params": {"name": "delegate", "arguments": {"tasks": ["one", "two"]}}}),
-    ]);
-    assert_eq!(out.len(), 3, "{out:?}");
-    assert_eq!(out[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(out[1]["result"]["tools"][0]["name"], "delegate");
-    let text = out[2]["result"]["content"][0]["text"].as_str().unwrap();
+fn the_mcp_server_introduces_its_tools_and_passes_calls_on() {
+    let hello = answer(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                              "params": {"protocolVersion": "2025-06-18"}}))
+    .unwrap();
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+    let ready = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(answer(ready), None);
+    let listed = answer(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
+    assert_eq!(listed["result"]["tools"][0]["name"], "check");
+    assert_eq!(listed["result"]["tools"][1]["name"], "delegate");
+    let done = answer(call("check", json!({}))).unwrap();
+    assert_eq!(done["result"]["content"][0]["text"], "check {}");
+    assert_eq!(done["result"]["isError"], false);
+}
+
+/// A client whose subagents just repeat their task.
+fn delegating() -> Client<Script, Refuser> {
+    let mut c = client(vec![]);
+    c.delegate = Some(Box::new(|tasks| {
+        tasks.iter().map(|t| Ok(format!("did {t}"))).collect()
+    }));
+    c
+}
+
+#[test]
+fn delegate_runs_each_task_and_refuses_too_many_or_none() {
+    let mut c = delegating();
+    let (text, failed) = c.call_tool("delegate", &json!({"tasks": ["one", "two"]}));
     assert!(
-        text.contains("did one") && text.contains("did two"),
+        !failed && text.contains("did one") && text.contains("did two"),
         "{text}"
     );
-}
-
-#[test]
-fn delegate_refuses_too_many_or_no_tasks() {
     for tasks in [json!([]), json!(["1", "2", "3", "4", "5"]), json!("x")] {
-        let out = serve(&[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "delegate", "arguments": {"tasks": tasks}}})]);
-        assert_eq!(out[0]["result"]["isError"], true, "{out:?}");
+        let (text, failed) = c.call_tool("delegate", &json!({"tasks": tasks}));
+        assert!(failed, "{text}");
     }
 }
 
@@ -112,7 +107,16 @@ fn a_subagent_only_reads_and_returns_its_answer() {
     let workspace = dir("subagent");
     let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/asking-agent.sh");
     static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
-    let answer = subagent::ask(agent, &workspace, None, "look", &INTERRUPTS).unwrap();
+    let setup = Setup {
+        agent: agent.into(),
+        verbose: false,
+        own_tools: true,
+        rules: true,
+        delegate: false,
+        model: None,
+    };
+    // The script never loads our tools, so this also covers the fallback.
+    let answer = subagent::ask(&setup, &workspace, "look", &INTERRUPTS).unwrap();
     assert_eq!(answer, "found it; write was cancel");
 }
 
@@ -171,21 +175,16 @@ fn only_our_own_delegate_tool_runs_without_asking() {
     let mut c = client(vec![
         json!({"id": 1, "result": {}}),
         json!({"id": 2, "result": {"sessionId": "s"}}),
-        permission(90, mcp_call("ours")),
+        permission(90, mcp_call("rs")),
         permission(91, mcp_call("theirs")),
         json!({"id": 3, "result": {"stopReason": "end_turn"}}),
     ]);
-    c.mcp = Some(McpServer {
-        name: "ours".into(),
-        command: "gemini-rs".into(),
-        args: vec!["mcp".into()],
-        env: vec![("A".into(), "b".into())],
-    });
+    c.tools = Some(mcp::Endpoint::open().unwrap());
     c.start().unwrap();
     c.prompt("go").unwrap();
     let offered = &c.transport.sent[1]["params"]["mcpServers"][0];
-    assert_eq!(offered["name"], "ours");
-    assert_eq!(offered["env"][0], json!({"name": "A", "value": "b"}));
+    assert_eq!(offered["name"], "rs");
+    assert_eq!(offered["args"][0], "mcp-proxy");
     let answer = |id: u64| {
         let sent = c.transport.sent.iter().find(|m| m["id"] == id).unwrap();
         sent["result"]["outcome"]["optionId"].clone()
@@ -212,23 +211,19 @@ fn a_call_refused_over_and_over_cancels_the_turn() {
         .filter(|m| m["method"] == "session/cancel");
     assert_eq!(cancels.count(), 1);
 }
-fn check_call() -> Value {
-    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-           "params": {"name": "check", "arguments": {}}})
-}
-
 #[test]
 fn the_check_tool_returns_what_the_users_command_said() {
-    let out = serve(&[check_call()]);
-    let text = out[0]["result"]["content"][0]["text"].as_str().unwrap();
+    let mut c = client(vec![]);
+    c.workspace = dir("check-tool");
+    let (text, failed) = c.call_tool("check", &json!({}));
+    assert!(failed, "{text}");
+    c.check = Some("echo undefined reference; false".into());
+    let (text, failed) = c.call_tool("check", &json!({}));
+    assert!(!failed, "{text}");
     assert!(
-        text.contains("FAILED") && text.contains("make: undefined"),
+        text.contains("FAILED") && text.contains("undefined reference"),
         "{text}"
     );
-    let out = serve_with(&[check_call()], None);
-    assert_eq!(out[0]["result"]["isError"], true, "{out:?}");
-    let listed = serve(&[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})]);
-    assert_eq!(listed[0]["result"]["tools"][1]["name"], "check");
 }
 
 fn rules_of(name: &str, user: &str, project: &str) -> (PathBuf, io::Result<Permissions>) {

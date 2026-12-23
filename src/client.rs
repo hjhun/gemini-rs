@@ -1,9 +1,10 @@
-use crate::mcp::{CHECK, DELEGATE};
+use crate::mcp::{self, Delegate, Endpoint, MAX_TASKS, SERVER};
 use crate::permissions::{Permissions, Verdict};
-use crate::policy::{Decision, FileDiff, ToolRequest, evaluate};
+use crate::policy::{Decision, FileDiff, ToolRequest, evaluate, is_protected, relative};
+use crate::{tools, verify};
 use serde_json::{Value, json};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,9 @@ const PROMPT: &str = "session/prompt";
 /// Tool kinds after which the workspace may differ.
 const CHANGING: [&str; 4] = ["edit", "delete", "move", "execute"];
 
+/// How much of a failed check after an edit goes back, and how long it may run.
+const DIAGNOSTICS: usize = 4000;
+const DIAGNOSE_TIME: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(90);
 /// How often the same call may be refused or fail in one turn.
 const REPEATS: u32 = 3;
@@ -66,20 +70,11 @@ impl Access {
         match self {
             // An edit that names no file cannot have been checked.
             Self::AutoEdit => request.kind == "edit" && !request.paths.is_empty(),
-            // gemini-cli asks this before reading outside the workspace.
-            Self::Auto => !request.title.starts_with("Allow access to absolute path"),
+            // Reading outside the workspace or its secrets is still asked.
+            Self::Auto => request.kind != "read",
             Self::Default | Self::Plan => false,
         }
     }
-}
-
-/// A stdio MCP server offered to the agent, whose `delegate` tool may run
-/// without asking.
-pub struct McpServer {
-    pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, String)>,
 }
 
 /// Newline-delimited JSON-RPC peer.
@@ -132,7 +127,15 @@ pub struct Client<T, U> {
     /// Told to the model with the next prompt: what happened to its calls or
     /// files that it could not see for itself.
     pub notes: Vec<String>,
-    pub mcp: Option<McpServer>,
+    /// Where gemini-cli reaches our tools.
+    pub tools: Option<Endpoint>,
+    /// Whether to offer the file and command tools, not only check and delegate.
+    pub files: bool,
+    /// The verification command behind the `check` tool.
+    pub check: Option<String>,
+    /// Run after each edit; its failure is returned with the edit.
+    pub on_edit: Option<String>,
+    pub delegate: Option<Box<Delegate>>,
     pub permissions: Permissions,
     /// Silence during a turn that is worth telling the user about.
     pub quiet: Duration,
@@ -153,7 +156,11 @@ impl<T: Transport, U: Ui> Client<T, U> {
             preamble: None,
             info: Info::default(),
             notes: Vec::new(),
-            mcp: None,
+            tools: None,
+            files: false,
+            check: None,
+            on_edit: None,
+            delegate: None,
             permissions: Permissions::default(),
             quiet: QUIET,
             stuck: (String::new(), 0),
@@ -162,16 +169,189 @@ impl<T: Transport, U: Ui> Client<T, U> {
     }
 
     fn mcp_servers(&self) -> Value {
-        let server = self.mcp.iter().map(|server| {
-            let env: Vec<Value> = server
-                .env
-                .iter()
-                .map(|(name, value)| json!({"name": name, "value": value}))
-                .collect();
-            json!({"name": server.name, "command": server.command,
-                   "args": server.args, "env": env})
+        let server = self.tools.iter().filter_map(|tools| {
+            let command = std::env::current_exe().ok()?;
+            Some(json!({"name": SERVER, "command": command,
+                        "args": ["mcp-proxy", tools.socket()], "env": []}))
         });
         Value::Array(server.collect())
+    }
+
+    /// Whether the model works with our tools rather than gemini-cli's.
+    pub fn owns_tools(&self) -> bool {
+        self.files && self.tools.as_ref().is_some_and(|t| t.listed)
+    }
+
+    /// Answers whatever gemini-cli has asked of our tools.
+    fn serve_tools(&mut self) {
+        while let Some(request) = self.tools.as_mut().and_then(Endpoint::next_request) {
+            let offered = tools::definitions(self.files, self.delegate.is_some());
+            if request.message["method"] == "tools/list"
+                && let Some(endpoint) = &mut self.tools
+            {
+                endpoint.listed = true;
+            }
+            let message = request.message.clone();
+            let reply = mcp::answer(&message, &offered, |name, args| {
+                // Only what was offered: with gemini-cli's tools ours stay off.
+                if offered.iter().any(|tool| tool["name"] == name) {
+                    self.call_tool(name, args)
+                } else {
+                    (format!("unknown tool: {name}"), true)
+                }
+            });
+            if let Some(reply) = reply {
+                request.reply(&reply);
+            }
+        }
+    }
+
+    /// Runs one of our tools for the model. Returns its result and whether it
+    /// failed.
+    pub fn call_tool(&mut self, name: &str, args: &Value) -> (String, bool) {
+        let result = match name {
+            "check" => self.run_check(),
+            "delegate" => self.run_delegate(args),
+            _ => self.run_tool(name, args),
+        };
+        match result {
+            Ok(text) => (text, false),
+            Err(text) => (text, true),
+        }
+    }
+
+    fn run_check(&mut self) -> Result<String, String> {
+        let command = self
+            .check
+            .clone()
+            .ok_or("the user has set no check command")?;
+        self.ui.notice(&format!("check: {command}"));
+        let check = verify::run(&command, &self.workspace, self.interrupts)
+            .map_err(|e| format!("the check could not run: {e}"))?;
+        let verdict = if check.ok { "passed" } else { "FAILED" };
+        Ok(format!("{verdict}\n\n{}", check.output))
+    }
+
+    fn run_delegate(&mut self, args: &Value) -> Result<String, String> {
+        let tasks: Option<Vec<String>> = args["tasks"]
+            .as_array()
+            .filter(|t| (1..=MAX_TASKS).contains(&t.len()))
+            .and_then(|t| t.iter().map(|v| v.as_str().map(String::from)).collect());
+        let tasks = tasks.ok_or(format!("tasks must be 1 to {MAX_TASKS} strings"))?;
+        let delegate = self.delegate.as_ref().ok_or("subagents are turned off")?;
+        self.ui.notice(&format!("delegate: {}", tasks.join(" | ")));
+        let reports: Vec<String> = delegate(&tasks)
+            .into_iter()
+            .zip(1..)
+            .map(|(result, number)| match result {
+                Ok(answer) => format!("## Subagent {number}\n\n{answer}"),
+                Err(e) => format!("## Subagent {number} failed\n\n{e}"),
+            })
+            .collect();
+        Ok(reports.join("\n\n"))
+    }
+
+    fn run_tool(&mut self, name: &str, args: &Value) -> Result<String, String> {
+        let call = tools::prepare(name, args, &self.workspace)?;
+        let request = call.request;
+        // gemini-cli's plan mode does not reach our tools.
+        if self.info.plan && CHANGING.contains(&request.kind.as_str()) {
+            self.ui
+                .notice(&format!("blocked (plan mode): {}", request.title));
+            return Err("refused: plan mode is read only".into());
+        }
+        let title = match name {
+            "run_command" => format!("run: {}", request.title),
+            _ => request.title.clone(),
+        };
+        self.ui.notice(&title);
+        self.running = title;
+        if self.interrupted() {
+            return Err("cancelled by the user".into());
+        }
+        match self.judge(&request, true) {
+            Ok(()) => {}
+            Err(Some(reason)) => {
+                return Err(format!("refused by policy ({reason}), not by the user"));
+            }
+            Err(None) => return Err("the user refused this call".into()),
+        }
+        let permissions = &self.permissions;
+        let hidden = |path: &Path| is_protected(path) || permissions.hides(path);
+        let mut result = tools::run(call.job, &self.workspace, &hidden, self.interrupts)?;
+        if request.kind == "edit"
+            && let Some(command) = &self.on_edit
+        {
+            let ran = verify::run_limited(
+                command,
+                &self.workspace,
+                self.interrupts,
+                DIAGNOSTICS,
+                DIAGNOSE_TIME,
+            );
+            match ran {
+                Ok(ran) if ran.code == Some(0) => {}
+                Ok(ran) => {
+                    result += &format!("\n\nThe check run after each edit failed:\n{}", ran.output);
+                }
+                Err(e) => result += &format!("\n\n(the check after edits could not run: {e})"),
+            }
+        }
+        Ok(result)
+    }
+
+    /// Applies the policy, the user's rules and the permission mode, asking the
+    /// user if they leave it open. `Err` carries the reason of a policy.
+    fn judge(&mut self, request: &ToolRequest, own: bool) -> Result<(), Option<String>> {
+        let denied = match evaluate(request, &self.workspace) {
+            Decision::Deny(reason) => Some(reason),
+            Decision::Ask => None,
+        };
+        let ruled = self.permissions.judge(request, &self.workspace);
+        let denied = denied.or_else(|| match &ruled {
+            Some(Verdict::Deny(reason)) => Some(reason.clone()),
+            _ => None,
+        });
+        if let Some(reason) = denied {
+            self.ui
+                .notice(&format!("blocked ({reason}): {}", request.title));
+            self.stall(&request.title);
+            return Err(Some(reason));
+        }
+        // Reading the workspace needs no question; secrets and the rest do.
+        let harmless = own
+            && request.kind == "read"
+            && !request.paths.is_empty()
+            && request
+                .paths
+                .iter()
+                .all(|path| relative(path, &self.workspace).is_some_and(|p| !is_protected(&p)));
+        let approved = match ruled {
+            _ if harmless => true,
+            Some(Verdict::Allow(pattern)) => {
+                self.ui.notice(&format!(
+                    "allowed by your rule {pattern:?}: {}",
+                    request.title
+                ));
+                true
+            }
+            _ if self.info.access.grants(request) => {
+                let mode = self.info.access.name();
+                self.ui
+                    .notice(&format!("approved by {mode} mode: {}", request.title));
+                true
+            }
+            _ => self.ui.approve(request),
+        };
+        if !approved {
+            self.stall(&request.title);
+            return Err(None);
+        }
+        self.stuck = (String::new(), 0);
+        if CHANGING.contains(&request.kind.as_str()) {
+            self.info.changes += 1;
+        }
+        Ok(())
     }
 
     /// Counts a call that got nowhere.
@@ -253,8 +433,18 @@ impl<T: Transport, U: Ui> Client<T, U> {
         if !matches!(mode, DEFAULT_MODE | "plan") {
             return Err(io::Error::other(format!("mode {mode} skips approvals")));
         }
-        let params = json!({"sessionId": self.info.session, "modeId": mode});
-        self.request("session/set_mode", params)?;
+        if self.owns_tools() {
+            // Our tools enforce it; gemini-cli's plan mode would block them.
+            if (mode == "plan") != self.info.plan {
+                self.notes.push(match mode {
+                    "plan" => "Plan mode: investigate and propose; changes are refused.".into(),
+                    _ => "Plan mode has ended; changes are allowed again.".into(),
+                });
+            }
+        } else {
+            let params = json!({"sessionId": self.info.session, "modeId": mode});
+            self.request("session/set_mode", params)?;
+        }
         self.info.plan = mode == "plan";
         self.info.access = if self.info.plan {
             Access::Plan
@@ -314,6 +504,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
         let mut heard = Instant::now();
         let mut pointed_out = false;
         loop {
+            self.serve_tools();
             let presses = self.interrupts.load(Ordering::SeqCst);
             let stuck = method == PROMPT && self.stuck.1 >= REPEATS;
             if (presses > 0 || stuck) && method == PROMPT && !cancel_sent {
@@ -406,7 +597,12 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 }
             }
             Some("tool_call") => {
-                if let Some(title) = update["title"].as_str() {
+                // Our own tools announce themselves when they run.
+                if let Some(title) = update["title"].as_str()
+                    && !update["toolCallId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("mcp_rs_"))
+                {
                     self.ui.notice(&format!("tool: {title}"));
                     self.running = title.to_string();
                 }
@@ -447,11 +643,8 @@ impl<T: Transport, U: Ui> Client<T, U> {
         let request = tool_request(&params["toolCall"]);
         let cancelled = json!({"outcome": "cancelled"});
         let mcp = &params["toolCall"]["_meta"]["gemini-cli"]["mcp"];
-        // Our own tools only read or run the user's check, so asking is noise.
-        let ours = self.mcp.as_ref().is_some_and(|server| {
-            mcp["server_name"] == server.name.as_str()
-                && [DELEGATE, CHECK].iter().any(|t| mcp["tool_name"] == *t)
-        });
+        // Our tools ask for approval themselves, when they are called.
+        let ours = self.tools.is_some() && mcp["server_name"] == SERVER;
         let outcome = if self.interrupted() {
             cancelled
         } else {
@@ -483,51 +676,20 @@ impl<T: Transport, U: Ui> Client<T, U> {
         }))
     }
 
+    /// Decides a call gemini-cli asks about.
     fn decide(&mut self, request: &ToolRequest) -> bool {
-        let denied = match evaluate(request, &self.workspace) {
-            Decision::Deny(reason) => Some(reason),
-            Decision::Ask => None,
-        };
-        let ruled = self.permissions.judge(request, &self.workspace);
-        let denied = denied.or_else(|| match &ruled {
-            Some(Verdict::Deny(reason)) => Some(reason.clone()),
-            _ => None,
-        });
-        if let Some(reason) = denied {
-            self.notes.push(format!(
-                "Refused by policy ({reason}), not by the user: {}",
-                request.title
-            ));
-            self.ui
-                .notice(&format!("blocked ({reason}): {}", request.title));
-            self.stall(&request.title);
-            return false;
-        }
-        let approved = match ruled {
-            Some(Verdict::Allow(pattern)) => {
-                self.ui.notice(&format!(
-                    "allowed by your rule {pattern:?}: {}",
-                    request.title
-                ));
-                true
+        match self.judge(request, false) {
+            Ok(()) => true,
+            Err(reason) => {
+                if let Some(reason) = reason {
+                    self.notes.push(format!(
+                        "Refused by policy ({reason}), not by the user: {}",
+                        request.title
+                    ));
+                }
+                false
             }
-            _ if self.info.access.grants(request) => {
-                let mode = self.info.access.name();
-                self.ui
-                    .notice(&format!("approved by {mode} mode: {}", request.title));
-                true
-            }
-            _ => self.ui.approve(request),
-        };
-        if approved {
-            self.stuck = (String::new(), 0);
-        } else {
-            self.stall(&request.title);
         }
-        if approved && CHANGING.contains(&request.kind.as_str()) {
-            self.info.changes += 1;
-        }
-        approved
     }
 }
 

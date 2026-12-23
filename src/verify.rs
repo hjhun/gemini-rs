@@ -25,14 +25,42 @@ pub struct Turn {
     pub verified: Option<bool>,
 }
 
-fn keep_tail(bytes: &mut Vec<u8>) {
-    let excess = bytes.len().saturating_sub(TAIL);
+fn keep_tail(bytes: &mut Vec<u8>, limit: usize) {
+    let excess = bytes.len().saturating_sub(limit);
     bytes.drain(..excess);
 }
 
-/// Runs the user's own check command in a process group of its own, so that
-/// an interrupt takes its children along.
+/// How a command ended.
+pub struct Ran {
+    /// `None` if a signal ended it.
+    pub code: Option<i32>,
+    pub output: String,
+    pub interrupted: bool,
+    pub timed_out: bool,
+}
+
+/// Runs the user's own check command.
 pub fn run(command: &str, workspace: &Path, interrupts: &AtomicUsize) -> io::Result<Check> {
+    let ran = run_limited(command, workspace, interrupts, TAIL, Duration::MAX)?;
+    let mut output = ran.output;
+    if ran.interrupted {
+        output.push_str("\n(interrupted)");
+    }
+    Ok(Check {
+        ok: ran.code == Some(0) && !ran.interrupted,
+        output,
+    })
+}
+
+/// Runs a shell command in a process group of its own, so that an interrupt or
+/// the time limit takes its children along. Keeps the last `limit` bytes.
+pub fn run_limited(
+    command: &str,
+    workspace: &Path,
+    interrupts: &AtomicUsize,
+    limit: usize,
+    timeout: Duration,
+) -> io::Result<Ran> {
     let mut child = Command::new("sh")
         .args(["-c", &format!("exec 2>&1\n{command}")])
         .current_dir(workspace)
@@ -50,18 +78,23 @@ pub fn run(command: &str, workspace: &Path, interrupts: &AtomicUsize) -> io::Res
         while let Ok(n @ 1..) = stdout.read(&mut buffer) {
             let mut tail = collected.lock().unwrap_or_else(PoisonError::into_inner);
             tail.extend_from_slice(&buffer[..n]);
-            keep_tail(&mut tail);
+            keep_tail(&mut tail, limit);
         }
     });
     // SAFETY: kill only takes a process group id and a signal number.
     let kill = || unsafe { libc::kill(group, libc::SIGKILL) };
-    let mut interrupted = false;
+    let started = Instant::now();
+    let (mut interrupted, mut timed_out) = (false, false);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if !interrupted && interrupts.load(Ordering::SeqCst) > 0 {
             interrupted = true;
+            kill();
+        }
+        if !timed_out && started.elapsed() > timeout {
+            timed_out = true;
             kill();
         }
         thread::sleep(Duration::from_millis(50));
@@ -74,13 +107,11 @@ pub fn run(command: &str, workspace: &Path, interrupts: &AtomicUsize) -> io::Res
         thread::sleep(Duration::from_millis(10));
     }
     let tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut output = String::from_utf8_lossy(&tail).into_owned();
-    if interrupted {
-        output.push_str("\n(interrupted)");
-    }
-    Ok(Check {
-        ok: status.success() && !interrupted,
-        output,
+    Ok(Ran {
+        code: status.code(),
+        output: String::from_utf8_lossy(&tail).into_owned(),
+        interrupted,
+        timed_out,
     })
 }
 

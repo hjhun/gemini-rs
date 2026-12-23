@@ -1,7 +1,6 @@
-use crate::client::Client;
 use crate::permissions::Permissions;
-use crate::process::{AgentProcess, INTERRUPTS};
-use crate::rules;
+use crate::process::INTERRUPTS;
+use crate::session::{self, Setup};
 use crate::ui::TerminalUi;
 use crate::verify::{self, prompt_verified};
 use std::io;
@@ -25,6 +24,8 @@ pub struct Parallel {
     pub model: Option<String>,
     /// Read-only planning, as chosen for the main session.
     pub plan: bool,
+    /// Whether the model uses gemini-rs's tools.
+    pub own_tools: bool,
     pub permissions: Permissions,
     /// Worktrees are created below this directory.
     pub root: PathBuf,
@@ -69,13 +70,18 @@ fn changed(tree: &Path, base: &str) -> io::Result<Vec<String>> {
 }
 
 fn work(options: &Parallel, label: &str, tree: &Path, report: &mut Report) -> io::Result<()> {
-    let agent = AgentProcess::spawn(&options.agent, tree, false)?;
-    let ui = TerminalUi::new(Some(label.to_string()));
-    let mut client = Client::new(agent, ui, tree.to_path_buf());
-    client.interrupts = &INTERRUPTS;
-    client.preamble = options.rules.then(|| rules::preamble(tree));
+    let setup = Setup {
+        agent: options.agent.clone(),
+        verbose: false,
+        own_tools: options.own_tools,
+        rules: options.rules,
+        delegate: false,
+        model: None,
+    };
+    let ui = || TerminalUi::new(Some(label.to_string()));
+    let mut client = session::open(&setup, tree, ui, &INTERRUPTS)?;
     client.permissions = options.permissions.clone();
-    client.start()?;
+    client.check = options.verify.clone();
     if options.plan {
         client.set_mode("plan")?;
     }

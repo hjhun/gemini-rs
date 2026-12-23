@@ -4,9 +4,37 @@
 인증과 모델 호출은 공식 CLI가 처리하며, gemini-rs는 Google 서비스에 직접
 접속하지 않습니다.
 
+모델의 **파일 읽기·검색·수정과 명령 실행은 gemini-rs가 직접 만든 Rust 도구**로
+처리합니다. gemini-cli의 내장 파일·명령 도구와 시스템 프롬프트는 세션마다 끄고
+바꿔 끼웁니다(사용자의 gemini 설정 파일은 바꾸지 않습니다).
+
+## 도구
+
+| 도구 | 하는 일 | 승인 |
+|---|---|---|
+| `read`, `list`, `search`, `find_files` | 줄 번호가 있는 읽기, 정규식·glob 검색(`.gitignore` 반영) | 작업 디렉터리 안은 없음. 밖이나 `.env` 등은 질문 |
+| `edit`, `write` | 정확한 문자열 치환, 파일 생성 | diff를 보고 승인 |
+| `run_command` | 셸 명령. 기본 120초, 최대 600초 | 승인 |
+| `check` | `--verify` 명령 | 없음 |
+| `delegate` | 읽기 전용 서브에이전트 최대 4개 | 없음 |
+
+- 결과는 약 3만 자에서 자릅니다. 긴 파일은 `offset`/`limit`으로 이어 읽고, 긴 명령
+  출력은 끝부분을 남깁니다.
+- `--on-edit <cmd>`를 주면 수정할 때마다 실행하고(60초 제한), 실패하면 출력을 그
+  수정 결과에 붙여 모델이 바로 보게 합니다. 승인 없이 실행합니다.
+- 검색은 `.env`, `.ssh` 같은 보호 파일과 `deny` 규칙의 파일을 건너뜁니다.
+- 웹 검색, 웹 읽기, todo, skill, 사용자의 MCP 서버는 gemini-cli 것을 그대로 씁니다.
+- 신뢰하지 않은 폴더이거나 관리자가 MCP를 꺼서 도구를 읽지 않으면, 알린 뒤
+  gemini-cli의 내장 도구로 동작합니다. `--gemini-tools`로 처음부터 그렇게 할 수
+  있습니다.
+
+**주의:** gemini 설정이나 정책 파일에서 `run_shell_command`, `write_file` 등에 건
+제한과 gemini의 도구 샌드박스는 gemini-rs의 도구에 **적용되지 않습니다.** 제한은
+아래의 `permissions.json`에 두십시오.
+
 ## 설치
 
-gemini-rs는 혼자서는 동작하지 않습니다. 로그인과 모델 호출, 파일·명령 도구는
+gemini-rs는 혼자서는 동작하지 않습니다. 로그인과 모델 호출은
 공식 gemini-cli가 담당하고 gemini-rs는 그것을 `gemini --acp`로 실행합니다.
 
 ### 1. gemini-cli 설치와 로그인
@@ -64,6 +92,8 @@ cargo install --path . --locked
 | `--verify <cmd>`, `--retries <n>` | 변경 후 통과해야 하는 명령과 수정 요청 횟수 |
 | `--no-rules` | gemini-rs의 작업 규칙과 `AGENTS.md`를 붙이지 않음 |
 | `--install-rules`, `--remove-rules` | 작업 규칙을 `~/.gemini/GEMINI.md`에 넣거나 뺌 |
+| `--gemini-tools` | gemini-cli의 도구와 시스템 프롬프트를 그대로 사용 |
+| `--on-edit <cmd>` | 수정할 때마다 실행하고 실패를 모델에게 전달 |
 | `--no-subagents` | 모델에게 `delegate` 도구를 주지 않음 |
 | `--parallel <file>`, `--jobs <n>` | 한 줄에 한 작업씩 병렬 실행 |
 | `--verbose` | gemini의 stderr 표시 |
@@ -120,29 +150,27 @@ cargo install --path . --locked
 
 - `allow`에 맞는 **명령**은 묻지 않고 실행합니다. `;`, `&`, `|`, `>`, `$` 같은 셸
   문자가 없는 단일 명령이고 작업 디렉터리 안에서 실행할 때만 적용합니다.
-- `deny`는 명령과, 작업 디렉터리 기준의 수정 경로에 적용합니다. 내장 차단 규칙과
+- `deny`는 명령과, 작업 디렉터리 기준의 읽기·수정 경로에 적용합니다. 내장 차단 규칙과
   `deny`가 `allow`보다 우선합니다.
 - 저장소의 `.gemini-rs.json`은 `deny`만 쓸 수 있습니다. `allow`는 무시합니다.
 - `allow`의 `*`는 인자 전체를 허용하므로 좁게 쓰십시오.
 
 ## 작업 규칙
 
-세션의 첫 질문 앞에 짧은 작업 규칙(`src/rules.md`)을 붙입니다. 저장소에
-`GEMINI.md`가 없고 `AGENTS.md`가 있으면 그 내용도 함께 보냅니다(작업 디렉터리
-밖을 가리키는 링크는 제외, 최대 32KB).
+gemini-rs는 자체 시스템 프롬프트(`src/system.md`)에 짧은 작업 규칙(`src/rules.md`)을
+붙여 보냅니다. 저장소에 `GEMINI.md`가 없고 `AGENTS.md`가 있으면 그 내용도 함께
+보냅니다(작업 디렉터리 밖을 가리키는 링크는 제외, 최대 32KB). `--gemini-tools`일
+때는 시스템 프롬프트를 바꾸지 않고 첫 질문 앞에 붙입니다.
 
-첫 질문에 붙인 규칙은 대화가 길어져 압축되면 흐려질 수 있습니다.
-`gemini-rs --install-rules`를 실행하면 `~/.gemini/GEMINI.md`의 표시된 구역에 규칙을
-넣어 **시스템 지시**가 되게 하고, 이후에는 첫 질문에 붙이지 않습니다. 기존 내용은
-그대로 두며, **일반 `gemini`도 이 규칙을 읽습니다.** `--remove-rules`로 되돌립니다.
+`gemini-rs --install-rules`는 `~/.gemini/GEMINI.md`의 표시된 구역에 규칙을 넣습니다.
+**일반 `gemini`도 이 규칙을 읽습니다.** `--remove-rules`로 되돌립니다.
 
 ## 서브에이전트
 
 모델은 `delegate` 도구로 서로 독립된 조사를 최대 4개까지 병렬 세션에 맡길 수
 있습니다. 각 세션은 새 컨텍스트에서 읽기만 하고(plan 모드, 승인 요청은 모두 거절)
-결과만 돌려주므로 승인 없이 실행합니다. gemini-rs가 MCP 서버(`gemini-rs mcp`)로
-제공합니다. gemini-cli에도 내장 `invoke_agent`가 있으니, 필요 없으면
-`--no-subagents`로 끄십시오. 세션마다 모델 사용량이 따로 듭니다.
+결과만 돌려주므로 승인 없이 실행합니다. gemini-cli의 내장 `invoke_agent`는 끕니다.
+필요 없으면 `--no-subagents`로 끄십시오. 세션마다 모델 사용량이 따로 듭니다.
 
 ## 멈춤과 복구
 
@@ -164,10 +192,7 @@ git 저장소에서는 턴 전후의 파일 상태를 기록합니다. `/diff`�
 ## 검증
 
 모델에게는 `check` 도구도 줍니다. `--verify`나 `/verify`의 명령을 작업 중간에 승인
-없이 실행해 결과를 바로 받습니다. 호출 여부는 모델이 정합니다(gemini-cli의 ACP
-모드는 hook을 실행하지 않아 수정마다 자동으로 끼워 넣을 수는 없습니다). `check`는
-gemini-cli가 비밀값을 뺀 환경에서 실행되므로 토큰이 필요한 명령은 다르게 동작할 수
-있습니다.
+없이 실행해 결과를 바로 받습니다. 호출 여부는 모델이 정합니다.
 
 `--verify`나 `/verify`로 지정한 명령은 파일 수정이나 명령 실행이 있었던 턴 뒤에
 실행합니다. 실패하면 출력을 gemini에 돌려주고 다시 수정하게 합니다. 이 명령은
@@ -188,11 +213,11 @@ git worktree remove --force <worktree> && git branch -D <branch>   # 버리기
 
 ## 한계: 보안 경계가 아닙니다
 
-- gemini-cli가 **승인을 요청한 호출만** 검사합니다. 읽기 도구, gemini가 안전하다고
-  보는 명령(예: `true`), gemini 설정에서 이미 허용한 도구는 묻지 않고 실행됩니다.
+- gemini-cli의 도구(웹, 사용자 MCP, `--gemini-tools`의 내장 도구)는 gemini가 **승인을
+  요청한 호출만** 검사합니다. gemini 설정에서 이미 허용한 것은 묻지 않고 실행됩니다.
 - 명령 검사는 실수 방지 수준입니다. 스크립트 안의 동작은 알 수 없습니다.
 - 셸 명령이 작업 디렉터리 밖에 쓰는 것은 차단하지 않습니다.
-- gemini-rs를 `kill -9`로 죽이면 gemini와 `delegate` 서버가 남을 수 있습니다.
+- gemini-rs를 `kill -9`로 죽이면 gemini가 남을 수 있습니다.
   터미널 닫기와 일반 `kill`은 함께 종료합니다.
 - 격리가 필요하면 gemini-cli의 `security.toolSandboxing`이나 컨테이너를 쓰십시오.
 

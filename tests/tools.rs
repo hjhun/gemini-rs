@@ -1,0 +1,280 @@
+#![cfg(unix)]
+//! gemini-rs's own tools, as the model calls them.
+use gemini_rs::client::{Access, Client, Transport, Ui};
+use gemini_rs::policy::ToolRequest;
+use gemini_rs::{session, tools};
+use serde_json::{Value, json};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("gemini-rs-tools-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("ws/src")).unwrap();
+    fs::write(
+        dir.join("ws/src/a.c"),
+        "int one;\nint two;\nint one_more;\n",
+    )
+    .unwrap();
+    fs::write(dir.join("ws/.env"), "TOKEN=hunter2\n").unwrap();
+    fs::write(dir.join("outside.txt"), "elsewhere\n").unwrap();
+    dir.canonicalize().unwrap().join("ws")
+}
+
+struct Unused;
+
+impl Transport for Unused {
+    fn send(&mut self, _: &Value) -> io::Result<()> {
+        Ok(())
+    }
+    fn recv(&mut self, _: Option<Duration>) -> io::Result<Value> {
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+#[derive(Default)]
+struct User {
+    yes: bool,
+    asked: Vec<ToolRequest>,
+}
+
+impl Ui for User {
+    fn agent_text(&mut self, _: &str) {}
+    fn notice(&mut self, _: &str) {}
+    fn approve(&mut self, request: &ToolRequest) -> bool {
+        self.asked.push(request.clone());
+        self.yes
+    }
+}
+
+type Session = Client<Unused, User>;
+
+fn session(workspace: &Path, yes: bool) -> Session {
+    let user = User { yes, asked: vec![] };
+    Client::new(Unused, user, workspace.to_path_buf())
+}
+
+fn call(c: &mut Session, name: &str, args: Value) -> Result<String, String> {
+    let (text, failed) = c.call_tool(name, &args);
+    if failed { Err(text) } else { Ok(text) }
+}
+
+#[test]
+fn reads_lists_and_searches_without_asking() {
+    let ws = dir("read");
+    let mut c = session(&ws, false);
+    let read = call(&mut c, "read", json!({"path": "src/a.c"})).unwrap();
+    assert!(
+        read.contains("1\tint one;") && read.contains("3\tint one_more;"),
+        "{read}"
+    );
+    let part = call(
+        &mut c,
+        "read",
+        json!({"path": "src/a.c", "offset": 2, "limit": 1}),
+    )
+    .unwrap();
+    assert!(
+        part.contains("int two;") && !part.contains("int one;"),
+        "{part}"
+    );
+    assert!(part.contains("offset"), "says there is more: {part}");
+    let list = call(&mut c, "list", json!({})).unwrap();
+    assert!(list.contains("src/"), "{list}");
+    let found = call(&mut c, "search", json!({"pattern": "one\\w*"})).unwrap();
+    assert!(found.contains("src/a.c:3: int one_more;"), "{found}");
+    let files = call(&mut c, "find_files", json!({"pattern": "*.c"})).unwrap();
+    assert!(files.contains("src/a.c"), "{files}");
+    assert!(c.ui.asked.is_empty());
+}
+
+#[test]
+fn secrets_and_files_outside_need_the_user_and_are_not_searched() {
+    let ws = dir("secret");
+    let mut c = session(&ws, false);
+    for path in [".env", "../outside.txt"] {
+        assert!(
+            call(&mut c, "read", json!({"path": path})).is_err(),
+            "{path}"
+        );
+    }
+    assert_eq!(c.ui.asked.len(), 2);
+    let found = call(&mut c, "search", json!({"pattern": "hunter2"})).unwrap();
+    assert!(
+        !found.contains("hunter2\n") && !found.contains(".env"),
+        "{found}"
+    );
+    c.ui.yes = true;
+    let read = call(&mut c, "read", json!({"path": "../outside.txt"})).unwrap();
+    assert!(read.contains("elsewhere"));
+}
+
+#[test]
+fn an_edit_is_shown_as_a_diff_and_made_only_if_approved() {
+    let ws = dir("edit");
+    let change = json!({"path": "src/a.c", "old_string": "int two;", "new_string": "int 2;"});
+    let mut c = session(&ws, false);
+    assert!(call(&mut c, "edit", change.clone()).is_err());
+    assert!(
+        fs::read_to_string(ws.join("src/a.c"))
+            .unwrap()
+            .contains("int two;")
+    );
+    let diff = &c.ui.asked[0].diffs[0];
+    assert!(diff.old.contains("int two;") && diff.new.contains("int 2;"));
+    assert_eq!(c.info.changes, 0);
+    c.ui.yes = true;
+    call(&mut c, "edit", change).unwrap();
+    assert!(
+        fs::read_to_string(ws.join("src/a.c"))
+            .unwrap()
+            .contains("int 2;")
+    );
+    assert!(c.info.changes > 0);
+}
+
+#[test]
+fn an_edit_that_is_not_exact_changes_nothing_and_asks_nothing() {
+    let ws = dir("inexact");
+    let mut c = session(&ws, true);
+    let edit = |old: &str| json!({"path": "src/a.c", "old_string": old, "new_string": "x"});
+    let missing = call(&mut c, "edit", edit("int three;")).unwrap_err();
+    assert!(missing.contains("not found"), "{missing}");
+    let twice = call(&mut c, "edit", edit("int one")).unwrap_err();
+    assert!(twice.contains("2 times"), "{twice}");
+    assert!(c.ui.asked.is_empty());
+    let all =
+        json!({"path": "src/a.c", "old_string": "int", "new_string": "long", "replace_all": true});
+    call(&mut c, "edit", all).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws.join("src/a.c"))
+            .unwrap()
+            .matches("long")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn the_policy_refuses_what_it_refused_before_even_in_auto() {
+    let ws = dir("policy");
+    let mut c = session(&ws, true);
+    c.info.access = Access::Auto;
+    for (name, args) in [
+        ("write", json!({"path": "../x", "content": "x"})),
+        ("write", json!({"path": ".env", "content": "x"})),
+        ("run_command", json!({"command": "git push --force"})),
+        (
+            "run_command",
+            json!({"command": "rm -rf ..", "directory": "src/.."}),
+        ),
+    ] {
+        let refused = call(&mut c, name, args.clone()).unwrap_err();
+        assert!(refused.contains("policy"), "{args}: {refused}");
+    }
+    assert!(c.ui.asked.is_empty());
+    call(
+        &mut c,
+        "write",
+        json!({"path": "new/b.c", "content": "int b;\n"}),
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(ws.join("new/b.c")).unwrap(), "int b;\n");
+}
+
+#[test]
+fn plan_mode_runs_nothing_that_changes() {
+    let ws = dir("plan");
+    let mut c = session(&ws, true);
+    c.info.plan = true;
+    for (name, args) in [
+        ("write", json!({"path": "b", "content": "x"})),
+        (
+            "edit",
+            json!({"path": "src/a.c", "old_string": "two", "new_string": "2"}),
+        ),
+        ("run_command", json!({"command": "touch b"})),
+    ] {
+        assert!(call(&mut c, name, args).unwrap_err().contains("plan mode"));
+    }
+    assert!(!ws.join("b").exists());
+    assert!(call(&mut c, "read", json!({"path": "src/a.c"})).is_ok());
+}
+
+#[test]
+fn a_command_returns_its_status_and_output() {
+    let ws = dir("command");
+    let mut c = session(&ws, true);
+    let ok = call(
+        &mut c,
+        "run_command",
+        json!({"command": "pwd", "directory": "src"}),
+    )
+    .unwrap();
+    assert!(ok.contains("/ws/src"), "{ok}");
+    let failed = call(
+        &mut c,
+        "run_command",
+        json!({"command": "echo oops; exit 3"}),
+    )
+    .unwrap();
+    assert!(
+        failed.contains("exit status 3") && failed.contains("oops"),
+        "{failed}"
+    );
+    let slow = json!({"command": "sleep 20", "timeout_seconds": 1});
+    let slow = call(&mut c, "run_command", slow).unwrap();
+    assert!(slow.contains("timed out"), "{slow}");
+    assert_eq!(c.ui.asked[0].kind, "execute");
+}
+
+#[test]
+fn a_failing_diagnostic_comes_back_with_the_edit() {
+    let ws = dir("diagnose");
+    let mut c = session(&ws, true);
+    c.on_edit = Some("grep -q two src/a.c || { echo lost two; false; }".into());
+    let fine = json!({"path": "src/a.c", "old_string": "int one;", "new_string": "int 1;"});
+    assert!(!call(&mut c, "edit", fine).unwrap().contains("lost"));
+    let broken = json!({"path": "src/a.c", "old_string": "int two;", "new_string": "int 2;"});
+    let result = call(&mut c, "edit", broken).unwrap();
+    assert!(result.contains("lost two"), "{result}");
+}
+
+#[test]
+fn check_runs_the_command_that_is_set_now() {
+    let ws = dir("check");
+    let mut c = session(&ws, false);
+    assert!(call(&mut c, "check", json!({})).is_err());
+    c.check = Some("echo CHECKED".into());
+    assert!(
+        call(&mut c, "check", json!({}))
+            .unwrap()
+            .contains("CHECKED")
+    );
+}
+
+#[test]
+fn long_results_are_cut_and_say_so() {
+    let ws = dir("long");
+    fs::write(ws.join("big"), "x".repeat(10) + &"\nline".repeat(20_000)).unwrap();
+    let mut c = session(&ws, true);
+    let read = call(&mut c, "read", json!({"path": "big"})).unwrap();
+    assert!(
+        read.len() < 40_000 && read.contains("offset"),
+        "{}",
+        read.len()
+    );
+    let out = call(&mut c, "run_command", json!({"command": "cat big"})).unwrap();
+    assert!(out.len() < 40_000, "{}", out.len());
+}
+#[test]
+fn no_tool_of_ours_shares_a_name_with_one_that_is_denied() {
+    // gemini-cli's policy matches MCP tools by their short name too.
+    for tool in tools::definitions(true, true) {
+        let name = tool["name"].as_str().unwrap();
+        let denied = session::REPLACED.contains(&format!("\"{name}\""));
+        assert!(!denied, "{name} would be removed from the model");
+    }
+}

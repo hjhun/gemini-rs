@@ -1,8 +1,7 @@
 //! A separate read-only session that answers one question.
-use crate::client::{Client, Ui};
+use crate::client::Ui;
 use crate::policy::ToolRequest;
-use crate::process::AgentProcess;
-use crate::rules;
+use crate::session::{self, Setup};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicUsize;
@@ -25,26 +24,18 @@ impl Ui for Silent {
 }
 
 pub fn ask(
-    agent: &str,
+    setup: &Setup,
     workspace: &Path,
-    model: Option<&str>,
     task: &str,
     interrupts: &'static AtomicUsize,
 ) -> io::Result<String> {
-    let process = AgentProcess::spawn(agent, workspace, false)?;
-    let mut client = Client::new(process, Silent::default(), workspace.to_path_buf());
-    client.interrupts = interrupts;
-    client.preamble = rules::guidance(workspace, &rules::home());
-    client.start()?;
+    let mut client = session::open(setup, workspace, Silent::default, interrupts)?;
     client.set_mode("plan")?;
-    if let Some(model) = model {
-        client.set_model(model)?;
-    }
     let stop = client.prompt(&format!(
         "You are a subagent. Investigate only; change nothing. Answer with your \
          findings, citing files and lines, and nothing else.\n\n{task}"
     ))?;
-    let mut answer = client.ui.0;
+    let mut answer = std::mem::take(&mut client.ui.0);
     if let Some((end, _)) = answer.char_indices().nth(LIMIT) {
         answer.truncate(end);
         answer.push_str("\n(answer cut off)");

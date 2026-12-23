@@ -132,6 +132,11 @@ impl Permissions {
         Some(Verdict::Deny(format!("your rule {pattern:?}")))
     }
 
+    /// Whether a rule keeps the model away from this workspace file.
+    pub fn hides(&self, relative: &Path) -> bool {
+        self.denied(&relative.to_string_lossy()).is_some()
+    }
+
     /// `None` leaves the decision to the user.
     pub fn judge(&self, request: &ToolRequest, workspace: &Path) -> Option<Verdict> {
         match request.kind.as_str() {
@@ -148,7 +153,7 @@ impl Permissions {
                 let pattern = self.allow.iter().find(|p| matches(p, line))?;
                 (here && single(line)).then(|| Verdict::Allow(pattern.clone()))
             }
-            "edit" | "delete" | "move" => request.paths.iter().find_map(|path| {
+            "edit" | "delete" | "move" | "read" => request.paths.iter().find_map(|path| {
                 let relative = policy::relative(path, workspace)?;
                 self.denied(&relative.to_string_lossy())
             }),

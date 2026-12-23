@@ -250,57 +250,99 @@ fn a_finished_agent_is_asked_to_stop_before_it_is_killed() {
     drop(process);
     assert!(dir.join("asked").exists());
 }
+/// A workspace for tool-agent.sh, which will make this one tool call.
+#[cfg(target_os = "linux")]
+fn calling(name: &str, tool: &str, arguments: &str) -> std::path::PathBuf {
+    let dir = empty_dir(name);
+    let call = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+    );
+    std::fs::write(dir.join("call.json"), call).unwrap();
+    std::fs::create_dir(dir.join("run")).unwrap();
+    dir
+}
+
+#[cfg(target_os = "linux")]
+fn with_tools(dir: &std::path::Path, extra: &[&str]) -> Command {
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tool-agent.sh");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gemini-rs"));
+    command
+        .args(["--agent-path", agent, "-p", "go", "--cwd"])
+        .arg(dir)
+        .args(extra)
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(Stdio::null());
+    command
+}
+
 #[cfg(target_os = "linux")]
 #[test]
-fn a_check_the_model_started_does_not_outlive_the_server() {
-    use std::io::Write;
+fn gemini_reaches_our_tools_and_is_started_without_its_own() {
+    let dir = calling("own-tools", "read", r#"{"path":"hello.txt"}"#);
+    std::fs::write(dir.join("hello.txt"), "from the workspace\n").unwrap();
+    let out = with_tools(&dir, &[]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    assert!(read("reply.json").contains("from the workspace"), "{out:?}");
+    assert!(read("args").contains("--policy"), "{}", read("args"));
+    assert!(read("system.md").contains("run_command"), "{out:?}");
+    let shown =
+        String::from_utf8_lossy(&out.stderr).into_owned() + &String::from_utf8_lossy(&out.stdout);
+    assert!(!shown.contains("built-in tools"), "{shown}");
+    let left = std::fs::read_dir(dir.join("run")).unwrap().count();
+    assert_eq!(left, 0, "the socket directory was left behind");
+}
 
-    let dir = empty_dir("check-signal");
-    let file = dir.join("check");
-    std::fs::write(&file, "echo $$ >pid; sleep 30").unwrap();
-    let mut server = Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
-        .args(["mcp", "--cwd"])
-        .arg(&dir)
-        .arg("--check-file")
-        .arg(&file)
-        .stdin(Stdio::piped())
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_runtime_directory_does_not_stop_the_start() {
+    // Unix socket paths are limited to about 100 bytes.
+    let dir = calling("long-runtime", "read", r#"{"path":"call.json"}"#);
+    let long = dir.join("run").join("x".repeat(120));
+    std::fs::create_dir(&long).unwrap();
+    let out = with_tools(&dir, &[])
+        .env("XDG_RUNTIME_DIR", &long)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("reply.json").exists(), "{out:?}");
+    assert_eq!(std::fs::read_dir(&long).unwrap().count(), 0, "{out:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gemini_tools_keeps_the_built_in_ones() {
+    let dir = calling("gemini-tools", "read", r#"{"path":"x"}"#);
+    let out = with_tools(&dir, &["--gemini-tools"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+    assert!(!read("args").contains("--policy"), "{}", read("args"));
+    assert!(read("system.md").is_empty());
+    assert!(read("reply.json").contains("unknown tool"), "{out:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_the_model_started_does_not_outlive_gemini_rs() {
+    let dir = calling("check-signal", "check", "{}");
+    let mut child = with_tools(&dir, &["--verify", "echo $$ >pid; sleep 30"])
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check"}}"#;
-    let mut stdin = server.stdin.take().unwrap();
-    writeln!(stdin, "{call}").unwrap();
     let read = || std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
     assert!(wait_for(|| read().ends_with('\n')));
     let pid: i32 = read().trim().parse().unwrap();
     // SAFETY: kill only takes a process id and a signal number.
-    unsafe { libc::kill(server.id() as i32, libc::SIGTERM) };
-    server.wait().unwrap();
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    child.wait().unwrap();
     let gone = wait_for(|| !std::path::Path::new(&format!("/proc/{pid}")).exists());
     // SAFETY: as above; this is the group the test itself started.
     unsafe { libc::kill(-pid, libc::SIGKILL) };
-    assert!(gone, "the check outlived the server");
+    assert!(gone, "the check outlived gemini-rs");
 }
-#[test]
-fn a_run_leaves_no_check_file_behind() {
-    let state = concat!(env!("CARGO_TARGET_TMPDIR"), "/check-file");
-    let _ = std::fs::remove_dir_all(state);
-    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-agent.sh");
-    for agent in [agent, "/bin/false"] {
-        Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
-            .args(["--agent-path", agent, "--verify", "true", "-p", "hi"])
-            .env("XDG_STATE_HOME", state)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-    }
-    let left: Vec<_> = std::fs::read_dir(format!("{state}/gemini-rs"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.starts_with("check-"))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
-}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn shift_tab_cycles_the_permissions_and_keeps_what_was_typed() {
