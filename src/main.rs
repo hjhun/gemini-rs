@@ -6,7 +6,7 @@ use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
 use gemini_rs::rules;
 use gemini_rs::session::{self, Setup};
 use gemini_rs::ui::{TerminalUi, sanitize};
-use gemini_rs::{mcp, native, snapshot, state, verify};
+use gemini_rs::{doctor, mcp, native, snapshot, state, verify};
 use rustyline::error::ReadlineError;
 use rustyline::{
     Cmd, ConditionalEventHandler, DefaultEditor, Event, EventContext, EventHandler, KeyCode,
@@ -23,6 +23,8 @@ const USAGE: &str = "usage: gemini-rs [options]
 On a terminal this is gemini-cli's own screen, with gemini-rs's tools for files
 and commands. -p, --parallel and --classic use gemini-rs's own line interface.
 
+  doctor                 check that this gemini-cli still works with gemini-rs
+                         (no sign-in or network; takes --agent-path)
       --classic          gemini-rs's own line interface, with its / commands
       --remove-extension unregister the gemini extension gemini-rs added
   -p, --prompt <text>    run one turn and exit
@@ -81,6 +83,8 @@ struct Options {
     on_edit: Option<String>,
     classic: bool,
     remove_extension: bool,
+    /// For `doctor`: the screen without a terminal, asking one thing.
+    headless_screen: Option<String>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
@@ -103,6 +107,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         on_edit: None,
         classic: false,
         remove_extension: false,
+        headless_screen: None,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -135,6 +140,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--gemini-tools" => options.own_tools = false,
             "--classic" => options.classic = true,
             "--remove-extension" => options.remove_extension = true,
+            "--headless-screen" => options.headless_screen = Some(value()?),
             "--on-edit" => options.on_edit = Some(value()?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -673,6 +679,10 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
     if options.plan {
         args.extend(["--approval-mode".to_string(), "plan".to_string()]);
     }
+    if let Some(prompt) = &options.headless_screen {
+        // Everything allowed, so that every tool is declared to the model.
+        args.extend(["-p", prompt, "--approval-mode", "yolo"].map(String::from));
+    }
     let permissions = permissions(workspace)?;
     let setup = setup(options, options.model.clone());
     native::run(&setup, workspace, &args, |host| {
@@ -691,7 +701,9 @@ fn run(options: Options) -> io::Result<bool> {
     let workspace = options.cwd.canonicalize()?;
     process::catch_interrupts();
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
-    if terminal && !options.classic && options.prompt.is_none() && options.parallel.is_none() {
+    let on_screen =
+        terminal && !options.classic && options.prompt.is_none() && options.parallel.is_none();
+    if on_screen || options.headless_screen.is_some() {
         return screen(&options, &workspace);
     }
     if let Some(file) = options.parallel.clone() {
@@ -712,6 +724,29 @@ fn run(options: Options) -> io::Result<bool> {
     repl(&options, &mut client).map(|()| true)
 }
 
+fn doctor(args: impl Iterator<Item = String>) -> ExitCode {
+    let agent = match parse(args) {
+        Ok(Some(options)) => options.agent,
+        Ok(None) => return ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    process::catch_interrupts();
+    match doctor::run(&agent) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            println!(
+                "FAIL {}\nuse gemini-rs --gemini-tools",
+                sanitize(&error.to_string())
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     // Started by gemini-cli to reach our tools.
@@ -726,6 +761,9 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         };
+    }
+    if args.next_if(|a| a == "doctor").is_some() {
+        return doctor(args);
     }
     let options = match parse(args) {
         Ok(Some(options)) => options,

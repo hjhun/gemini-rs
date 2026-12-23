@@ -1,6 +1,7 @@
 pub mod background;
 pub mod client;
 pub mod commands;
+pub mod doctor;
 pub mod mcp;
 pub mod native;
 pub mod parallel;

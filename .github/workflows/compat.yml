@@ -1,0 +1,31 @@
+name: gemini-cli compatibility
+# gemini-rs depends on how gemini-cli names its tools, reads policy and prompt
+# files and loads extensions. This runs `gemini-rs doctor` against the newest
+# release every week, so that a change shows here before it shows to a user.
+on:
+  schedule:
+    - cron: '17 0 * * 1'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['src/**', '.github/workflows/compat.yml']
+permissions:
+  contents: read
+jobs:
+  doctor:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The version known to work tells a broken check from a changed gemini.
+        gemini: ['0.74.1', 'latest']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: gemini-cli
+        run: |
+          node --version
+          npm install --prefix "$RUNNER_TEMP/gemini" "@google/gemini-cli@${{ matrix.gemini }}"
+      - run: cargo build --release --locked
+      - run: target/release/gemini-rs doctor --agent-path "$RUNNER_TEMP/gemini/node_modules/.bin/gemini"

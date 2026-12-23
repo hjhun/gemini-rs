@@ -35,6 +35,25 @@
 `--classic`은 gemini-rs 자체의 줄 단위 화면입니다. `-p`와 `--parallel`도 이 방식으로
 동작합니다. 아래의 "승인 정책"부터 "검증"까지는 이 방식의 설명입니다.
 
+## gemini-cli 호환성 확인
+
+gemini-rs는 gemini-cli의 도구 이름, 정책 파일, 시스템 프롬프트 지정, extension 방식에
+의존하므로 gemini-cli를 업데이트한 뒤에는 확인하십시오.
+
+```bash
+gemini-rs doctor          # --agent-path <gemini> 로 대상 지정 가능
+```
+
+설치된 gemini-cli를 임시 홈에서 가짜 모델 서버에 연결해, 모델에게 전달되는 도구와
+프롬프트, skill 목록, 도구 호출 한 번을 검사합니다. 로그인과 네트워크가 필요 없고
+사용자의 설정은 건드리지 않습니다. `FAIL`이 있으면 종료 코드가 1이며, 고쳐질 때까지
+`gemini-rs --gemini-tools`를 쓰십시오.
+
+검사하지 못하는 것: 조직 관리자가 로그인 계정에 건 MCP·extension 차단, 화면의
+표시와 승인 창, 실제 모델의 동작.
+
+GitHub Actions(`compat.yml`)가 매주 0.74.1과 최신 gemini-cli에 같은 검사를 합니다.
+
 ## 도구
 
 | 도구 | 하는 일 | 승인 |
