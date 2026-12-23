@@ -1,4 +1,5 @@
 use crate::client::{Client, Transport, Ui};
+use crate::process::Tracked;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -40,6 +41,7 @@ pub fn run(command: &str, workspace: &Path, interrupts: &AtomicUsize) -> io::Res
         .process_group(0)
         .spawn()?;
     let group = -(child.id() as libc::pid_t);
+    let _tracked = Tracked::new(child.id());
     let mut stdout = child.stdout.take().expect("stdout was piped");
     let tail = Arc::new(Mutex::new(Vec::new()));
     let collected = Arc::clone(&tail);

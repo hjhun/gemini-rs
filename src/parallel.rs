@@ -1,4 +1,5 @@
 use crate::client::Client;
+use crate::permissions::Permissions;
 use crate::process::{AgentProcess, INTERRUPTS};
 use crate::rules;
 use crate::ui::TerminalUi;
@@ -24,6 +25,7 @@ pub struct Parallel {
     pub model: Option<String>,
     /// Read-only planning, as chosen for the main session.
     pub plan: bool,
+    pub permissions: Permissions,
     /// Worktrees are created below this directory.
     pub root: PathBuf,
 }
@@ -72,6 +74,7 @@ fn work(options: &Parallel, label: &str, tree: &Path, report: &mut Report) -> io
     let mut client = Client::new(agent, ui, tree.to_path_buf());
     client.interrupts = &INTERRUPTS;
     client.preamble = options.rules.then(|| rules::preamble(tree));
+    client.permissions = options.permissions.clone();
     client.start()?;
     if options.plan {
         client.set_mode("plan")?;

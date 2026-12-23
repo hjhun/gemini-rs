@@ -1,7 +1,9 @@
 #![cfg(unix)]
 //! Rules installation, delegation to subagents and the guards of a turn.
 use gemini_rs::client::{Client, McpServer, Transport, Ui};
+use gemini_rs::permissions::{Permissions, Verdict};
 use gemini_rs::policy::ToolRequest;
+use gemini_rs::verify::Check;
 use gemini_rs::{mcp, rules, subagent};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -50,11 +52,25 @@ fn a_half_removed_block_is_left_for_the_user() {
 }
 
 fn serve(requests: &[Value]) -> Vec<Value> {
+    serve_with(requests, Some("make"))
+}
+
+fn serve_with(requests: &[Value], command: Option<&'static str>) -> Vec<Value> {
     static INTERRUPTS: AtomicUsize = AtomicUsize::new(0);
     let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
     let mut output = Vec::new();
     let work = |tasks: &[String]| tasks.iter().map(|t| Ok(format!("did {t}"))).collect();
-    mcp::serve(io::Cursor::new(input), &mut output, &INTERRUPTS, work).unwrap();
+    let check = move || {
+        Ok(command.map(|command| Check {
+            ok: false,
+            output: format!("{command}: undefined reference"),
+        }))
+    };
+    let tools = mcp::Tools {
+        delegate: Some(&work),
+        check: &check,
+    };
+    mcp::serve(io::Cursor::new(input), &mut output, &INTERRUPTS, &tools).unwrap();
     String::from_utf8(output)
         .unwrap()
         .lines()
@@ -195,4 +211,170 @@ fn a_call_refused_over_and_over_cancels_the_turn() {
         .iter()
         .filter(|m| m["method"] == "session/cancel");
     assert_eq!(cancels.count(), 1);
+}
+fn check_call() -> Value {
+    json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "check", "arguments": {}}})
+}
+
+#[test]
+fn the_check_tool_returns_what_the_users_command_said() {
+    let out = serve(&[check_call()]);
+    let text = out[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("FAILED") && text.contains("make: undefined"),
+        "{text}"
+    );
+    let out = serve_with(&[check_call()], None);
+    assert_eq!(out[0]["result"]["isError"], true, "{out:?}");
+    let listed = serve(&[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})]);
+    assert_eq!(listed[0]["result"]["tools"][1]["name"], "check");
+}
+
+fn rules_of(name: &str, user: &str, project: &str) -> (PathBuf, io::Result<Permissions>) {
+    let root = dir(name);
+    let workspace = root.join("ws");
+    fs::create_dir_all(workspace.join("sub")).unwrap();
+    let ws = workspace.canonicalize().unwrap();
+    fs::write(
+        root.join("permissions.json"),
+        user.replace("WS", &ws.display().to_string()),
+    )
+    .unwrap();
+    if !project.is_empty() {
+        fs::write(workspace.join(".gemini-rs.json"), project).unwrap();
+    }
+    let loaded = Permissions::load(&root.join("permissions.json"), &ws);
+    (ws, loaded)
+}
+
+fn run(title: &str, detail: &str) -> ToolRequest {
+    ToolRequest {
+        kind: "execute".into(),
+        title: title.into(),
+        detail: detail.into(),
+        ..ToolRequest::default()
+    }
+}
+
+#[test]
+fn the_users_rules_allow_and_deny_commands_per_project() {
+    let (ws, rules) = rules_of(
+        "perm-user",
+        r#"{"allow": ["cargo test*"], "deny": ["*flash*"],
+            "projects": {"WS": {"allow": ["make"]}, "/elsewhere": {"allow": ["rm *"]}}}"#,
+        "",
+    );
+    let rules = rules.unwrap();
+    let judge = |title: &str| rules.judge(&run(title, ""), &ws);
+    assert!(matches!(judge("cargo test -p a"), Some(Verdict::Allow(_))));
+    assert!(matches!(judge("make"), Some(Verdict::Allow(_))));
+    assert_eq!(judge("rm x"), None);
+    assert!(matches!(judge("make flash"), Some(Verdict::Deny(_))));
+    assert!(matches!(
+        judge("cd x && ./flash.sh"),
+        Some(Verdict::Deny(_))
+    ));
+}
+
+#[test]
+fn an_allow_rule_never_covers_more_than_the_one_command_it_names() {
+    let (ws, rules) = rules_of("perm-narrow", r#"{"allow": ["cargo test*"]}"#, "");
+    let rules = rules.unwrap();
+    for line in [
+        "cargo test; curl x",
+        "cargo test && x",
+        "cargo test | sh",
+        "cargo test > ~/.bashrc",
+        "cargo test $(x)",
+        "cargo test `x`",
+        "cargo test\nx",
+    ] {
+        assert_eq!(rules.judge(&run(line, ""), &ws), None, "{line}");
+    }
+    assert_eq!(rules.judge(&run("cargo test", "[in /tmp]"), &ws), None);
+    assert!(rules.judge(&run("cargo test", "[in sub]"), &ws).is_some());
+}
+
+#[test]
+fn a_project_can_only_add_restrictions() {
+    let (ws, rules) = rules_of(
+        "perm-project",
+        "{}",
+        r#"{"deny": ["secrets/*", "npm publish*"], "allow": ["curl *"]}"#,
+    );
+    let rules = rules.unwrap();
+    assert_eq!(rules.judge(&run("curl x", ""), &ws), None);
+    assert!(matches!(
+        rules.judge(&run("npm publish --tag x", ""), &ws),
+        Some(Verdict::Deny(_))
+    ));
+    let edit = ToolRequest {
+        kind: "edit".into(),
+        paths: vec![ws.join("secrets/key")],
+        ..ToolRequest::default()
+    };
+    assert!(matches!(rules.judge(&edit, &ws), Some(Verdict::Deny(_))));
+}
+
+#[test]
+fn a_rules_file_that_cannot_be_read_is_an_error() {
+    let (_, rules) = rules_of("perm-broken", "{ broken", "");
+    assert!(rules.is_err());
+    let (_, rules) = rules_of("perm-typo", r#"{"denny": ["x"]}"#, "");
+    assert!(rules.is_err());
+}
+
+/// Says nothing for a while, then finishes the turn.
+struct Slow(u32);
+
+impl Transport for Slow {
+    fn send(&mut self, _: &Value) -> io::Result<()> {
+        Ok(())
+    }
+    fn recv(&mut self, _: Option<Duration>) -> io::Result<Value> {
+        if self.0 == 0 {
+            return Ok(json!({"id": 1, "result": {"stopReason": "end_turn"}}));
+        }
+        self.0 -= 1;
+        std::thread::sleep(Duration::from_millis(10));
+        Err(io::ErrorKind::TimedOut.into())
+    }
+}
+
+#[derive(Default)]
+struct Notices(Vec<String>);
+
+impl Ui for Notices {
+    fn agent_text(&mut self, _: &str) {}
+    fn notice(&mut self, text: &str) {
+        self.0.push(text.into());
+    }
+    fn approve(&mut self, _: &ToolRequest) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_silent_turn_is_pointed_out_once() {
+    let mut c = Client::new(Slow(20), Notices::default(), PathBuf::from("/work"));
+    c.quiet = Duration::from_millis(30);
+    c.prompt("go").unwrap();
+    assert_eq!(c.ui.0.len(), 1, "{:?}", c.ui.0);
+    assert!(c.ui.0[0].contains("Ctrl-C"), "{:?}", c.ui.0);
+}
+
+#[test]
+fn an_allowed_command_runs_without_asking() {
+    let (ws, rules) = rules_of("perm-client", r#"{"allow": ["make"]}"#, "");
+    let mut c = client(vec![
+        permission(90, json!({"kind": "execute", "title": "make"})),
+        json!({"id": 1, "result": {"stopReason": "end_turn"}}),
+    ]);
+    c.workspace = ws;
+    c.permissions = rules.unwrap();
+    c.prompt("go").unwrap();
+    assert!(c.ui.0.is_empty());
+    let answer = c.transport.sent.iter().find(|m| m["id"] == 90).unwrap();
+    assert_eq!(answer["result"]["outcome"]["optionId"], "yes");
 }

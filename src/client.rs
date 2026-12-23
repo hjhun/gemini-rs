@@ -1,3 +1,5 @@
+use crate::mcp::{CHECK, DELEGATE};
+use crate::permissions::{Permissions, Verdict};
 use crate::policy::{Decision, FileDiff, ToolRequest, evaluate};
 use serde_json::{Value, json};
 use std::io;
@@ -15,6 +17,7 @@ const PROMPT: &str = "session/prompt";
 /// Tool kinds after which the workspace may differ.
 const CHANGING: [&str; 4] = ["edit", "delete", "move", "execute"];
 
+const QUIET: Duration = Duration::from_secs(90);
 /// How often the same call may be refused or fail in one turn.
 const REPEATS: u32 = 3;
 
@@ -77,8 +80,13 @@ pub struct Client<T, U> {
     /// files that it could not see for itself.
     pub notes: Vec<String>,
     pub mcp: Option<McpServer>,
+    pub permissions: Permissions,
+    /// Silence during a turn that is worth telling the user about.
+    pub quiet: Duration,
     /// The call that keeps being refused or failing, and how many times.
     stuck: (String, u32),
+    /// The tool call the agent last announced and has not finished.
+    running: String,
 }
 
 impl<T: Transport, U: Ui> Client<T, U> {
@@ -93,7 +101,10 @@ impl<T: Transport, U: Ui> Client<T, U> {
             info: Info::default(),
             notes: Vec::new(),
             mcp: None,
+            permissions: Permissions::default(),
+            quiet: QUIET,
             stuck: (String::new(), 0),
+            running: String::new(),
         }
     }
 
@@ -233,6 +244,8 @@ impl<T: Transport, U: Ui> Client<T, U> {
             .send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         let deadline = (method != PROMPT).then(|| Instant::now() + STARTUP_TIMEOUT);
         let mut cancel_sent = false;
+        let mut heard = Instant::now();
+        let mut pointed_out = false;
         loop {
             let presses = self.interrupts.load(Ordering::SeqCst);
             let stuck = method == PROMPT && self.stuck.1 >= REPEATS;
@@ -259,10 +272,22 @@ impl<T: Transport, U: Ui> Client<T, U> {
                             format!("no reply to {method} within {STARTUP_TIMEOUT:?}"),
                         ));
                     }
+                    if method == PROMPT && !pointed_out && heard.elapsed() > self.quiet {
+                        pointed_out = true;
+                        let running = match self.running.as_str() {
+                            "" => String::new(),
+                            tool => format!(" (last tool: {tool})"),
+                        };
+                        self.ui.notice(&format!(
+                            "nothing heard for {}s{running}; Ctrl-C cancels the turn",
+                            self.quiet.as_secs()
+                        ));
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),
             };
+            (heard, pointed_out) = (Instant::now(), false);
             match message["method"].as_str() {
                 Some("session/update") => self.update(&message["params"]["update"]),
                 Some("session/request_permission") => self.permission(&message)?,
@@ -316,16 +341,21 @@ impl<T: Transport, U: Ui> Client<T, U> {
             Some("tool_call") => {
                 if let Some(title) = update["title"].as_str() {
                     self.ui.notice(&format!("tool: {title}"));
+                    self.running = title.to_string();
                 }
             }
             Some("tool_call_update") if update["status"] == "failed" => {
+                self.running.clear();
                 self.ui.notice("tool failed");
                 if let Some(title) = update["title"].as_str() {
                     self.stall(title);
                 }
             }
-            Some("tool_call_update") if update["status"] == "completed" && changing => {
-                self.info.changes += 1;
+            Some("tool_call_update") if update["status"] == "completed" => {
+                self.running.clear();
+                if changing {
+                    self.info.changes += 1;
+                }
             }
             Some("usage_update") => {
                 self.info.context = update["used"].as_u64().zip(update["size"].as_u64());
@@ -350,9 +380,10 @@ impl<T: Transport, U: Ui> Client<T, U> {
         let request = tool_request(&params["toolCall"]);
         let cancelled = json!({"outcome": "cancelled"});
         let mcp = &params["toolCall"]["_meta"]["gemini-cli"]["mcp"];
-        // Our subagents only read, so asking about them would be noise.
+        // Our own tools only read or run the user's check, so asking is noise.
         let ours = self.mcp.as_ref().is_some_and(|server| {
-            mcp["server_name"] == server.name.as_str() && mcp["tool_name"] == crate::mcp::TOOL
+            mcp["server_name"] == server.name.as_str()
+                && [DELEGATE, CHECK].iter().any(|t| mcp["tool_name"] == *t)
         });
         let outcome = if self.interrupted() {
             cancelled
@@ -390,6 +421,11 @@ impl<T: Transport, U: Ui> Client<T, U> {
             Decision::Deny(reason) => Some(reason),
             Decision::Ask => None,
         };
+        let ruled = self.permissions.judge(request, &self.workspace);
+        let denied = denied.or_else(|| match &ruled {
+            Some(Verdict::Deny(reason)) => Some(reason.clone()),
+            _ => None,
+        });
         if let Some(reason) = denied {
             self.notes.push(format!(
                 "Refused by policy ({reason}), not by the user: {}",
@@ -400,7 +436,16 @@ impl<T: Transport, U: Ui> Client<T, U> {
             self.stall(&request.title);
             return false;
         }
-        let approved = self.ui.approve(request);
+        let approved = match ruled {
+            Some(Verdict::Allow(pattern)) => {
+                self.ui.notice(&format!(
+                    "allowed by your rule {pattern:?}: {}",
+                    request.title
+                ));
+                true
+            }
+            _ => self.ui.approve(request),
+        };
         if approved {
             self.stuck = (String::new(), 0);
         } else {

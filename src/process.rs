@@ -80,18 +80,39 @@ fn pass_on_termination() {
     });
 }
 
+/// Keeps a process group on the list of those to stop with gemini-rs.
+pub(crate) struct Tracked(Option<usize>);
+
+impl Tracked {
+    pub(crate) fn new(group: u32) -> Self {
+        pass_on_termination();
+        let group = group as i32;
+        Self(GROUPS.iter().position(|free| {
+            free.compare_exchange(0, group, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        }))
+    }
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            GROUPS[slot].store(0, Ordering::SeqCst);
+        }
+    }
+}
+
 /// An agent running as a child process, spoken to over its stdio. It has its
 /// own process group so that Ctrl-C reaches only gemini-rs.
 pub struct AgentProcess {
     child: Child,
     stdin: ChildStdin,
     messages: Receiver<Value>,
-    slot: Option<usize>,
+    _tracked: Tracked,
 }
 
 impl AgentProcess {
     pub fn spawn(program: &str, workspace: &Path, verbose: bool) -> io::Result<Self> {
-        pass_on_termination();
         let mut child = Command::new(program)
             .arg("--acp")
             .current_dir(workspace)
@@ -105,11 +126,7 @@ impl AgentProcess {
             .process_group(0)
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("cannot run {program}: {e}")))?;
-        let group = child.id() as i32;
-        let slot = GROUPS.iter().position(|free| {
-            free.compare_exchange(0, group, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-        });
+        let tracked = Tracked::new(child.id());
         let stdin = child.stdin.take().expect("stdin was piped");
         let stdout = child.stdout.take().expect("stdout was piped");
         let (sender, messages) = channel();
@@ -128,7 +145,7 @@ impl AgentProcess {
             child,
             stdin,
             messages,
-            slot,
+            _tracked: tracked,
         })
     }
 }
@@ -170,8 +187,5 @@ impl Drop for AgentProcess {
         // Whatever is left of the group goes now.
         signal_group(group, libc::SIGKILL);
         let _ = self.child.wait();
-        if let Some(slot) = self.slot {
-            GROUPS[slot].store(0, Ordering::SeqCst);
-        }
     }
 }

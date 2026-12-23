@@ -39,6 +39,7 @@ fn runs_each_task_in_its_own_worktree_and_keeps_only_changed_ones() {
         rules: true,
         model: None,
         plan: false,
+        permissions: Default::default(),
         root,
     };
     let reports = run(&options).unwrap();
@@ -76,6 +77,7 @@ fn refuses_a_directory_that_is_not_a_repository() {
         rules: true,
         model: None,
         plan: false,
+        permissions: Default::default(),
         root: dir.join("trees"),
     };
     assert!(run(&options).is_err());

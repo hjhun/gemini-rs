@@ -223,6 +223,7 @@ fn parallel(repo: &Path, tasks: &[&str]) -> Parallel {
         rules: false,
         model: None,
         plan: false,
+        permissions: Default::default(),
         root: repo.with_file_name("trees"),
     }
 }

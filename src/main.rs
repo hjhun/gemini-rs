@@ -1,6 +1,7 @@
 use gemini_rs::client::{Client, McpServer};
 use gemini_rs::commands::{self, Command};
 use gemini_rs::parallel::{self, Parallel};
+use gemini_rs::permissions::{self, Permissions};
 use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
 use gemini_rs::rules;
 use gemini_rs::ui::{TerminalUi, sanitize};
@@ -61,6 +62,8 @@ struct Options {
     parallel: Option<PathBuf>,
     jobs: usize,
     verbose: bool,
+    /// Where the MCP server finds the check command of the session it serves.
+    check_file: Option<PathBuf>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
@@ -79,6 +82,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         parallel: None,
         jobs: 3,
         verbose: false,
+        check_file: None,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -108,6 +112,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--parallel" => options.parallel = Some(value()?.into()),
             "--jobs" => options.jobs = number(value()?)? as usize,
             "--verbose" => options.verbose = true,
+            "--check-file" => options.check_file = Some(value()?.into()),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(None);
@@ -150,6 +155,10 @@ fn delegate_server(options: &Options, workspace: &Path) -> io::Result<McpServer>
     if let Some(model) = &options.model {
         args.extend(["--model".into(), model.clone()]);
     }
+    args.extend(["--check-file".into(), text(&check_file())]);
+    if !options.subagents {
+        args.push("--no-subagents".into());
+    }
     let env = PASSED_ON
         .iter()
         .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
@@ -163,7 +172,40 @@ fn delegate_server(options: &Options, workspace: &Path) -> io::Result<McpServer>
     })
 }
 
-/// The MCP server side of the delegate tool.
+/// Removes the check file however the run ends.
+struct CheckFile;
+
+impl Drop for CheckFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(check_file());
+    }
+}
+
+fn check_file() -> PathBuf {
+    state::dir().join(format!("check-{}", std::process::id()))
+}
+
+/// Tells the MCP server which command `check` runs from now on.
+fn set_check(command: Option<&str>) {
+    let written = std::fs::create_dir_all(state::dir())
+        .and_then(|()| std::fs::write(check_file(), command.unwrap_or_default()));
+    if let Err(e) = written {
+        eprintln!("gemini-rs: the model cannot run the check itself: {e}");
+    }
+}
+
+fn permissions(workspace: &Path) -> io::Result<Permissions> {
+    let rules = Permissions::load(&permissions::user_file(), workspace)?;
+    if rules.ignored_allow {
+        eprintln!(
+            "gemini-rs: \"allow\" in {} is ignored; only your own file may allow",
+            permissions::PROJECT_FILE
+        );
+    }
+    Ok(rules)
+}
+
+/// The MCP server side of our tools.
 fn serve(options: &Options, workspace: &Path) -> io::Result<()> {
     let work = |tasks: &[String]| {
         std::thread::scope(|scope| {
@@ -186,7 +228,21 @@ fn serve(options: &Options, workspace: &Path) -> io::Result<()> {
         })
     };
     let input = io::BufReader::new(io::stdin());
-    mcp::serve(input, io::stdout().lock(), &INTERRUPTS, work)
+    let check = || {
+        let command = match &options.check_file {
+            Some(file) => std::fs::read_to_string(file).unwrap_or_default(),
+            None => String::new(),
+        };
+        match command.trim() {
+            "" => Ok(None),
+            command => verify::run(command, workspace, &INTERRUPTS).map(Some),
+        }
+    };
+    let tools = mcp::Tools {
+        delegate: options.subagents.then_some(&work),
+        check: &check,
+    };
+    mcp::serve(input, io::stdout().lock(), &INTERRUPTS, &tools)
 }
 
 /// `restart` is the session to come back to after losing the agent.
@@ -198,9 +254,8 @@ fn connect(options: &Options, workspace: &Path, restart: Option<&str>) -> io::Re
     if options.rules {
         client.preamble = rules::guidance(workspace, &rules::home());
     }
-    if options.subagents {
-        client.mcp = Some(delegate_server(options, workspace)?);
-    }
+    client.permissions = permissions(workspace)?;
+    client.mcp = Some(delegate_server(options, workspace)?);
     eprintln!("gemini-rs: connecting to {} ...", options.agent);
     client.start().map_err(|e| {
         let hint = "common causes: not signed in (run the official `gemini` once), \
@@ -304,6 +359,7 @@ fn parallel(
         rules: options.rules,
         model,
         plan,
+        permissions: permissions(workspace)?,
         root: state::dir().join("worktrees"),
     })?;
     let mut success = true;
@@ -510,6 +566,7 @@ fn repl(options: &Options, client: &mut Session) -> io::Result<()> {
             Command::Mode(mode) => client.set_mode(mode),
             Command::Verify(command) => {
                 check = command;
+                set_check(check.as_deref());
                 eprintln!("verify: {}", check.as_deref().unwrap_or("off"));
                 Ok(())
             }
@@ -619,6 +676,8 @@ fn run(options: Options) -> io::Result<bool> {
         let model = options.model.clone();
         return parallel(&options, &workspace, &file, check, model, options.plan);
     }
+    let _check = CheckFile;
+    set_check(options.verify.as_deref());
     let mut client = connect(&options, &workspace, None)?;
     if let Some(prompt) = &options.prompt {
         return turn(

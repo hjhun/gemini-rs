@@ -250,3 +250,54 @@ fn a_finished_agent_is_asked_to_stop_before_it_is_killed() {
     drop(process);
     assert!(dir.join("asked").exists());
 }
+#[cfg(target_os = "linux")]
+#[test]
+fn a_check_the_model_started_does_not_outlive_the_server() {
+    use std::io::Write;
+
+    let dir = empty_dir("check-signal");
+    let file = dir.join("check");
+    std::fs::write(&file, "echo $$ >pid; sleep 30").unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+        .args(["mcp", "--cwd"])
+        .arg(&dir)
+        .arg("--check-file")
+        .arg(&file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"check"}}"#;
+    let mut stdin = server.stdin.take().unwrap();
+    writeln!(stdin, "{call}").unwrap();
+    let read = || std::fs::read_to_string(dir.join("pid")).unwrap_or_default();
+    assert!(wait_for(|| read().ends_with('\n')));
+    let pid: i32 = read().trim().parse().unwrap();
+    // SAFETY: kill only takes a process id and a signal number.
+    unsafe { libc::kill(server.id() as i32, libc::SIGTERM) };
+    server.wait().unwrap();
+    let gone = wait_for(|| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+    // SAFETY: as above; this is the group the test itself started.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+    assert!(gone, "the check outlived the server");
+}
+#[test]
+fn a_run_leaves_no_check_file_behind() {
+    let state = concat!(env!("CARGO_TARGET_TMPDIR"), "/check-file");
+    let _ = std::fs::remove_dir_all(state);
+    let agent = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-agent.sh");
+    for agent in [agent, "/bin/false"] {
+        Command::new(env!("CARGO_BIN_EXE_gemini-rs"))
+            .args(["--agent-path", agent, "--verify", "true", "-p", "hi"])
+            .env("XDG_STATE_HOME", state)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+    }
+    let left: Vec<_> = std::fs::read_dir(format!("{state}/gemini-rs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("check-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}

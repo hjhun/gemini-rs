@@ -231,6 +231,26 @@ fn is_below(path: &Path, workspace: &Path) -> bool {
     target != root && target.starts_with(&root)
 }
 
+/// The simple commands of a shell line, without wrappers such as `env`.
+pub(crate) fn simple_commands(line: &str) -> Vec<String> {
+    split_commands(line)
+        .iter()
+        .map(|words| strip_wrappers(words).join(" "))
+        .collect()
+}
+
+/// The workspace itself or somewhere below it.
+pub(crate) fn is_within(path: &Path, workspace: &Path) -> bool {
+    resolve(path, workspace).starts_with(resolve(workspace, workspace))
+}
+
+/// `path` as seen from the workspace root, if it is inside.
+pub(crate) fn relative(path: &Path, workspace: &Path) -> Option<PathBuf> {
+    let target = resolve(path, workspace);
+    let relative = target.strip_prefix(resolve(workspace, workspace)).ok()?;
+    Some(relative.to_path_buf())
+}
+
 fn denied_path(path: &Path, workspace: &Path) -> Option<String> {
     if !is_below(path, workspace) {
         return Some(format!("{} is outside the workspace", path.display()));
@@ -247,6 +267,9 @@ pub fn is_protected(path: &Path) -> bool {
     path.components().any(|c| {
         let name = c.as_os_str().to_string_lossy();
         // .gemini holds the settings that could switch approvals off.
-        matches!(name.as_ref(), ".git" | ".ssh" | ".gemini" | ".env") || name.starts_with(".env.")
+        matches!(
+            name.as_ref(),
+            ".git" | ".ssh" | ".gemini" | ".env" | ".gemini-rs.json"
+        ) || name.starts_with(".env.")
     })
 }

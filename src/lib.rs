@@ -2,6 +2,7 @@ pub mod client;
 pub mod commands;
 pub mod mcp;
 pub mod parallel;
+pub mod permissions;
 pub mod policy;
 pub mod process;
 pub mod render;
