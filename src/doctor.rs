@@ -7,10 +7,11 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -120,24 +121,30 @@ pub fn judge(body: &Value, server: &str) -> Vec<Finding> {
     findings
 }
 
-/// Stands in for the model: asks for one file to be read, then stops.
+/// Stands in for the model: asks for one call after another, then stops.
 pub struct FakeApi {
     url: String,
     requests: Arc<Mutex<Vec<Value>>>,
 }
 
 impl FakeApi {
+    /// Asks for one file to be read.
     pub fn start(file: &str) -> io::Result<Self> {
+        Self::scripted(vec![("read", json!({"path": file}))])
+    }
+
+    /// Asks for these calls of our tools, each after the one before is answered.
+    pub fn scripted(calls: Vec<(&'static str, Value)>) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let url = format!("http://{}", listener.local_addr()?);
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let (seen, file) = (Arc::clone(&requests), file.to_string());
+        let (seen, calls) = (Arc::clone(&requests), Arc::new(calls));
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
-                let (seen, file) = (Arc::clone(&seen), file.clone());
+                let (seen, calls) = (Arc::clone(&seen), Arc::clone(&calls));
                 // A request that cannot be read shows up as one that never came.
-                thread::spawn(move || answer(stream, &seen, &file));
+                thread::spawn(move || answer(stream, &seen, &calls));
             }
         });
         Ok(Self { url, requests })
@@ -156,7 +163,11 @@ impl FakeApi {
     }
 }
 
-fn answer(mut stream: TcpStream, seen: &Mutex<Vec<Value>>, file: &str) -> io::Result<()> {
+fn answer(
+    mut stream: TcpStream,
+    seen: &Mutex<Vec<Value>>,
+    calls: &[(&str, Value)],
+) -> io::Result<()> {
     stream.set_read_timeout(Some(LIMIT))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut first = String::new();
@@ -182,16 +193,21 @@ fn answer(mut stream: TcpStream, seen: &Mutex<Vec<Value>>, file: &str) -> io::Re
         seen.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(body.clone());
-        let answered = body["contents"].to_string().contains("functionResponse");
-        let read = declared(&body)
+        let answered = body["contents"]
+            .as_array()
             .into_iter()
-            .find(|name| name.starts_with("mcp_") && name.ends_with("_read"));
-        match read {
-            Some(name) if !answered => {
-                json!({"functionCall": {"name": name, "args": {"path": file}}})
-            }
-            _ => json!({"text": "done"}),
-        }
+            .flatten()
+            .filter_map(|content| content["parts"].as_array())
+            .flatten()
+            .filter(|part| !part["functionResponse"].is_null())
+            .count();
+        let call = calls.get(answered).and_then(|(tool, args)| {
+            let name = declared(&body)
+                .into_iter()
+                .find(|n| n.starts_with("mcp_") && n.ends_with(&format!("_{tool}")))?;
+            Some(json!({"functionCall": {"name": name, "args": args}}))
+        });
+        call.unwrap_or_else(|| json!({"text": "done"}))
     } else {
         json!({"text": r#"{"reasoning":"done","next_speaker":"user"}"#})
     };
@@ -251,6 +267,22 @@ impl Sandbox {
         Ok(sandbox)
     }
 
+    fn workspace(&self) -> PathBuf {
+        self.0.join("ws")
+    }
+
+    /// gemini-rs as the user would start it here.
+    fn gemini_rs(&self, agent: &Path, api: &str, how: &[&str]) -> io::Result<Command> {
+        let mut command = self.command(std::env::current_exe()?, api);
+        command
+            .arg("--agent-path")
+            .arg(agent)
+            .arg("--cwd")
+            .arg(self.workspace())
+            .args(how);
+        Ok(command)
+    }
+
     /// The environment holds nothing of the user's but where programs are.
     fn command(&self, program: impl AsRef<std::ffi::OsStr>, api: &str) -> Command {
         let mut command = Command::new(program);
@@ -301,13 +333,7 @@ fn finish(mut command: Command, log: &Path) -> io::Result<String> {
 fn check(agent: &Path, name: &str, server: &str, how: &[&str]) -> io::Result<Vec<Finding>> {
     let sandbox = Sandbox::new(server)?;
     let api = FakeApi::start(PROBE)?;
-    let mut command = sandbox.command(std::env::current_exe()?, api.url());
-    command
-        .arg("--agent-path")
-        .arg(agent)
-        .arg("--cwd")
-        .arg(sandbox.0.join("ws"))
-        .args(how);
+    let command = sandbox.gemini_rs(agent, api.url(), how)?;
     let output = finish(command, &sandbox.0.join("log"))?;
     let requests = api.requests();
     let Some(first) = requests.iter().find(|r| !declared(r).is_empty()) else {
@@ -335,6 +361,179 @@ fn check(agent: &Path, name: &str, server: &str, how: &[&str]) -> io::Result<Vec
     Ok(findings)
 }
 
+/// Whether what an allow rule covers runs unasked, and only that. Without a
+/// terminal nobody can be asked, so anything else is refused.
+fn check_rules(agent: &Path) -> io::Result<Vec<Finding>> {
+    let sandbox = Sandbox::new("rules")?;
+    let rules = sandbox.0.join("home/.config/gemini-rs");
+    fs::create_dir_all(&rules)?;
+    fs::write(
+        rules.join("permissions.json"),
+        r#"{"allow": ["touch allowed*"]}"#,
+    )?;
+    let api = FakeApi::scripted(vec![
+        ("run_command", json!({"command": "touch allowed-file"})),
+        ("run_command", json!({"command": "touch other-file"})),
+    ])?;
+    let command = sandbox.gemini_rs(agent, api.url(), &["--headless-ask", "go"])?;
+    finish(command, &sandbox.0.join("log"))?;
+    Ok(vec![
+        finding(
+            sandbox.workspace().join("allowed-file").exists(),
+            "a command an allow rule covers runs unasked",
+            "gemini-cli ignores the allow rules of permissions.json".into(),
+        ),
+        finding(
+            !sandbox.workspace().join("other-file").exists(),
+            "a command no rule covers still needs you",
+            "a command that no allow rule covers ran unasked".into(),
+        ),
+    ])
+}
+
+/// What gemini-cli shows on the terminal it was given.
+type Shown = Arc<Mutex<Vec<u8>>>;
+
+/// Starts `command` on a terminal of its own. Returns what types into it.
+fn on_terminal(command: &mut Command) -> io::Result<(Child, fs::File, Shown)> {
+    let (mut master, mut slave) = (-1, -1);
+    let size = libc::winsize {
+        ws_row: 50,
+        ws_col: 160,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty fills in the two descriptors; the name and the settings
+    // are not asked for.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &size,
+        )
+    };
+    if opened != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both were just opened and belong to nothing else.
+    let (master, slave) = unsafe { (fs::File::from_raw_fd(master), fs::File::from_raw_fd(slave)) };
+    // SAFETY: only sets a flag on a descriptor we own.
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    command
+        .env("TERM", "xterm-256color")
+        .stdin(slave.try_clone()?)
+        .stdout(slave.try_clone()?)
+        .stderr(slave);
+    // SAFETY: between fork and exec only async signal safe calls are made.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    let shown = Shown::default();
+    let (mut reader, seen) = (master.try_clone()?, Arc::clone(&shown));
+    // Ends when the last process on the terminal has gone.
+    thread::spawn(move || {
+        let mut buffer = [0; 4096];
+        while let Ok(n @ 1..) = reader.read(&mut buffer) {
+            let mut seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+            seen.extend_from_slice(&buffer[..n]);
+        }
+    });
+    Ok((child, master, shown))
+}
+
+fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let started = Instant::now();
+    while !done() && started.elapsed() < limit {
+        thread::sleep(Duration::from_millis(100));
+    }
+    done()
+}
+
+/// On gemini-cli's screen itself: whether the output of a running command is
+/// shown, and whether Esc stops it.
+fn check_terminal(agent: &Path) -> io::Result<Vec<Finding>> {
+    let sandbox = Sandbox::new("terminal")?;
+    // The command line itself does not hold what the command prints.
+    let script = "printf 'gemini-rs-%s\\n' shown; echo $$ >pid; exec sleep 60";
+    let api = FakeApi::scripted(vec![("run_command", json!({"command": script}))])?;
+    let mut command = sandbox.gemini_rs(agent, api.url(), &["-y", "--screen-prompt", "go"])?;
+    let (mut child, mut keys, shown) = on_terminal(&mut command)?;
+    let _tracked = Tracked::new(child.id());
+    let pid = sandbox.workspace().join("pid");
+    let number = || {
+        let text = fs::read_to_string(&pid).ok()?;
+        text.trim().parse::<libc::pid_t>().ok()
+    };
+    let started = within(LIMIT, || number().is_some());
+    let text = || {
+        let shown = shown.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&shown).into_owned()
+    };
+    let displayed = started
+        && within(Duration::from_secs(10), || {
+            text().contains("gemini-rs-shown")
+        });
+    let running = number().map(|pid| PathBuf::from(format!("/proc/{pid}")));
+    let stopped = match &running {
+        Some(process) => {
+            keys.write_all(b"\x1b")?;
+            within(Duration::from_secs(10), || !process.exists())
+        }
+        None => false,
+    };
+    // A command that Esc did not stop has a process group of its own.
+    if let (false, Some(pid)) = (stopped, number()) {
+        // SAFETY: kill only takes a process group id and a signal number.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        // SAFETY: as above; the child leads the session it was started in.
+        unsafe { libc::kill(-(child.id() as libc::pid_t), signal) };
+        within(Duration::from_secs(2), || {
+            matches!(child.try_wait(), Ok(Some(_)))
+        });
+    }
+    child.wait()?;
+    if !started {
+        return Ok(vec![Finding {
+            ok: false,
+            what: "gemini-cli's screen never ran the command it was given".into(),
+        }]);
+    }
+    Ok(vec![
+        finding(
+            displayed,
+            "the output of a running command is shown",
+            "gemini-cli does not show the output of a running command".into(),
+        ),
+        finding(
+            stopped,
+            "Esc stops a running command",
+            "Esc does not stop a running command".into(),
+        ),
+    ])
+}
+
+fn report(findings: Vec<Finding>) -> bool {
+    let mut fine = true;
+    for finding in findings {
+        fine &= finding.ok;
+        let mark = if finding.ok { "ok  " } else { "FAIL" };
+        println!("  {mark} {}", crate::ui::sanitize(&finding.what));
+    }
+    fine
+}
+
 /// Checks both ways of running and prints what it found. False if anything is
 /// wrong.
 pub fn run(agent: &str) -> io::Result<bool> {
@@ -359,12 +558,12 @@ pub fn run(agent: &str) -> io::Result<bool> {
         ("-p and --classic", "rs", ["-p", "go"]),
     ] {
         println!("{name}:");
-        for finding in check(&agent, name, server, &how)? {
-            fine &= finding.ok;
-            let mark = if finding.ok { "ok  " } else { "FAIL" };
-            println!("  {mark} {}", crate::ui::sanitize(&finding.what));
-        }
+        fine &= report(check(&agent, name, server, &how)?);
     }
+    println!("allow rules:");
+    fine &= report(check_rules(&agent)?);
+    println!("on a terminal:");
+    fine &= report(check_terminal(&agent)?);
     if !fine {
         println!(
             "\ngemini-rs and this gemini-cli do not fit. Until gemini-rs is updated, \

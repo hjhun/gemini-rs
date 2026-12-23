@@ -25,10 +25,13 @@ command=$(sed 's/.*"command":"\([^"]*\)".*/\1/' "$source/gemini-extension.json")
 rm -f to from && mkfifo to from
 "$command" mcp-proxy <to >from &
 exec 3>to 4<from
+# What comes before the answer, such as progress, has no id.
 ask() {
     printf '%s\n' "$1" >&3
-    read -r answer <&4
-    printf '%s\n' "$answer"
+    while IFS= read -r answer <&4; do
+        printf '%s\n' "$answer"
+        case $answer in *'"id":'*) break ;; esac
+    done
 }
 : >replies.jsonl
 ask '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' >/dev/null

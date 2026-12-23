@@ -119,3 +119,20 @@ fn doctor_fails_when_gemini_cannot_be_run() {
         "{out:?}"
     );
 }
+
+#[test]
+fn the_fake_api_can_ask_for_one_call_after_another() {
+    let api = FakeApi::scripted(vec![
+        ("run_command", json!({"command": "first"})),
+        ("run_command", json!({"command": "second"})),
+    ])
+    .unwrap();
+    let mut body = request(&[], "", &good_prompt());
+    let answered = json!({"functionResponse": {"name": "x", "response": {}}});
+    for (turns, expected) in [(0, "first"), (1, "second"), (2, "done")] {
+        let parts: Vec<Value> = (0..turns).map(|_| answered.clone()).collect();
+        body["contents"] = json!([{"role": "user", "parts": parts}]);
+        let reply = post(&api, &body);
+        assert!(reply.contains(expected), "{turns}: {reply}");
+    }
+}

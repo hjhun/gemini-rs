@@ -310,3 +310,94 @@ fn allow_rules_are_handed_to_gemini_so_that_it_does_not_ask() {
     // Never more than one command, so this can match nothing.
     assert!(!policy.contains("a && b"), "{policy}");
 }
+
+fn denied(dir: &Path, id: u64) -> String {
+    let result = result(dir, id);
+    assert_eq!(result["decision"], "deny", "{result}");
+    result["reason"].as_str().unwrap().into()
+}
+
+#[test]
+fn slash_commands_show_and_undo_a_turn_without_asking_the_model() {
+    let dir = workspace("slash");
+    start(
+        &dir,
+        "",
+        &[
+            before(10, "one"),
+            write(11, "a.txt", "model\n"),
+            after(12),
+            before(13, "gemini-rs:diff"),
+            before(14, "gemini-rs:undo"),
+            before(15, "gemini-rs:undo"),
+            before(16, "go on"),
+        ],
+    );
+    assert!(denied(&dir, 13).contains("+model"));
+    assert!(denied(&dir, 14).contains("a.txt"));
+    assert_eq!(read(&dir, "a.txt"), "inside\n");
+    assert!(denied(&dir, 15).contains("nothing"));
+    let next = result(&dir, 16)["hookSpecificOutput"].to_string();
+    assert!(next.contains("reverted"), "{next}");
+    let commands = dir.join("home/.local/share/gemini-rs/extension/commands");
+    for name in ["diff", "undo"] {
+        let text = fs::read_to_string(commands.join(format!("{name}.toml"))).unwrap();
+        assert!(text.contains(&format!("gemini-rs:{name}")), "{text}");
+    }
+    // A gemini started by hand has no turns to show, and no model to bother.
+    let input = json!({"hook_event_name": "BeforeAgent", "prompt": "gemini-rs:undo"});
+    fs::write(dir.join("hook.json"), input.to_string()).unwrap();
+    let out = command(&dir, BIN)
+        .arg("hook")
+        .env_remove("GEMINI_RS_SOCKET")
+        .stdin(fs::File::open(dir.join("hook.json")).unwrap())
+        .output()
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(answer["decision"], "deny", "{answer}");
+}
+
+#[test]
+fn a_running_command_reports_what_it_prints() {
+    let dir = workspace("progress");
+    let script = "printf '\\033[31mp-%s\\033[0m\\n' one; sleep 2; echo over";
+    let mut request: Value = serde_json::from_str(&call(11, "run_command", json!({}))).unwrap();
+    request["params"]["arguments"]["command"] = script.into();
+    request["params"]["_meta"] = json!({"progressToken": "tok"});
+    let quiet = json!({"command": "sleep 2"});
+    start(
+        &dir,
+        "",
+        &[request.to_string(), call(12, "run_command", quiet)],
+    );
+    let replies = read(&dir, "replies.jsonl");
+    let sent: Vec<Value> = replies
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|m| m["method"] == "notifications/progress")
+        .collect();
+    assert!(!sent.is_empty(), "{replies}");
+    for note in &sent {
+        assert_eq!(note["params"]["progressToken"], "tok", "{note}");
+    }
+    let message = sent.last().unwrap()["params"]["message"].as_str().unwrap();
+    assert!(message.contains("p-one"), "{message}");
+    assert!(
+        !message.contains('\u{1b}') && !message.contains("[31m"),
+        "{message}"
+    );
+    assert!(text(&dir, 11).contains("over"));
+    assert!(text(&dir, 12).contains("exit status 0"));
+}
+
+#[test]
+fn yolo_reads_outside_the_workspace_without_a_second_call() {
+    let dir = workspace("outside");
+    fs::write(dir.join("far.txt"), "far away\n").unwrap();
+    let far = dir.join("far.txt").display().to_string();
+    let calls = [call(11, "read", json!({"path": far}))];
+    start(&dir, "", &calls);
+    assert_eq!(result(&dir, 11)["isError"], true);
+    start(&dir, "-y", &calls);
+    assert!(text(&dir, 11).contains("far away"), "{}", text(&dir, 11));
+}

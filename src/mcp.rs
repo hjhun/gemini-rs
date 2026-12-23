@@ -2,6 +2,7 @@
 //! `gemini-rs mcp-proxy <socket>` as an MCP server, which only passes lines
 //! between its stdio and the socket; the tools run in gemini-rs itself, where
 //! the approval policy and the user are.
+use crate::ui::sanitize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::DirBuilderExt;
@@ -10,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
+use std::time::Duration;
 
 /// The name of the MCP server, so the model sees `mcp_rs_read_file`.
 pub const SERVER: &str = "rs";
@@ -28,10 +30,78 @@ pub struct Request {
 }
 
 impl Request {
+    /// Where to tell of the progress of this call, if gemini-cli asks to hear.
+    pub fn progress(&self) -> Option<Progress> {
+        let token = self.message["params"]["_meta"]["progressToken"].clone();
+        if token.is_null() {
+            return None;
+        }
+        Some(Progress {
+            stream: self.stream.try_clone().ok()?,
+            token,
+            sent: 0,
+        })
+    }
+
     pub fn reply(mut self, reply: &Value) {
         // A gemini that is gone has no use for the answer.
         let _ = writeln!(self.stream, "{reply}");
     }
+}
+
+/// Lines of a running command that gemini-cli is shown, and how long each.
+const SHOWN_LINES: usize = 5;
+const SHOWN_WIDTH: usize = 200;
+
+/// The progress of one call, which gemini-cli shows in the tool's box.
+pub struct Progress {
+    stream: UnixStream,
+    token: Value,
+    sent: u64,
+}
+
+impl Progress {
+    pub fn report(&mut self, elapsed: Duration, output: &[u8]) {
+        // It has to grow with every notification.
+        self.sent = elapsed.as_secs().max(self.sent + 1);
+        let note = json!({"jsonrpc": "2.0", "method": "notifications/progress",
+            "params": {"progressToken": self.token, "progress": self.sent,
+                       "message": latest(&String::from_utf8_lossy(output))}});
+        // A gemini that is gone has no use for it.
+        let _ = writeln!(self.stream, "{note}");
+    }
+}
+
+/// Text without the sequences a terminal would act on.
+fn plain(text: &str) -> String {
+    let mut plain = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            plain.push(c);
+            continue;
+        }
+        match chars.next() {
+            // Control sequences end with a letter or the like.
+            Some('[') => _ = chars.find(|c| ('@'..='~').contains(c)),
+            // Operating system commands end with a bell or ESC \.
+            Some(']') => _ = chars.find(|c| matches!(c, '\u{7}' | '\\')),
+            _ => {}
+        }
+    }
+    plain
+}
+
+/// The last lines of the output, as a terminal would have them by now.
+fn latest(output: &str) -> String {
+    let lines: Vec<String> = plain(output)
+        .lines()
+        // A carriage return draws over the line.
+        .filter_map(|line| line.trim_end_matches('\r').rsplit('\r').next())
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| sanitize(&line.chars().take(SHOWN_WIDTH).collect::<String>()))
+        .collect();
+    lines[lines.len().saturating_sub(SHOWN_LINES)..].join("\n")
 }
 
 /// The socket one session's tools are served on, in a directory of its own.

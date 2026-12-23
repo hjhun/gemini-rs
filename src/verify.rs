@@ -39,9 +39,26 @@ pub struct Ran {
     pub timed_out: bool,
 }
 
+/// Told, about once a second, how long a command has run and what it has
+/// written so far.
+pub type Watch<'a> = dyn FnMut(Duration, &[u8]) + 'a;
+
+/// How often a running command is reported.
+const REPORT: Duration = Duration::from_secs(1);
+
 /// Runs the user's own check command.
 pub fn run(command: &str, workspace: &Path, interrupts: &AtomicUsize) -> io::Result<Check> {
-    let ran = run_limited(command, workspace, interrupts, TAIL, Duration::MAX)?;
+    run_reporting(command, workspace, interrupts, &mut |_, _| {})
+}
+
+/// `run`, reporting to `watch` meanwhile.
+pub fn run_reporting(
+    command: &str,
+    workspace: &Path,
+    interrupts: &AtomicUsize,
+    watch: &mut Watch,
+) -> io::Result<Check> {
+    let ran = run_watched(command, workspace, interrupts, TAIL, Duration::MAX, watch)?;
     let mut output = ran.output;
     if ran.interrupted {
         output.push_str("\n(interrupted)");
@@ -60,6 +77,25 @@ pub fn run_limited(
     interrupts: &AtomicUsize,
     limit: usize,
     timeout: Duration,
+) -> io::Result<Ran> {
+    run_watched(
+        command,
+        workspace,
+        interrupts,
+        limit,
+        timeout,
+        &mut |_, _| {},
+    )
+}
+
+/// `run_limited`, reporting to `watch` meanwhile.
+pub fn run_watched(
+    command: &str,
+    workspace: &Path,
+    interrupts: &AtomicUsize,
+    limit: usize,
+    timeout: Duration,
+    watch: &mut Watch,
 ) -> io::Result<Ran> {
     let mut child = Command::new("sh")
         .args(["-c", &format!("exec 2>&1\n{command}")])
@@ -84,6 +120,7 @@ pub fn run_limited(
     // SAFETY: kill only takes a process group id and a signal number.
     let kill = || unsafe { libc::kill(group, libc::SIGKILL) };
     let started = Instant::now();
+    let mut reported = started;
     let (mut interrupted, mut timed_out) = (false, false);
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -96,6 +133,12 @@ pub fn run_limited(
         if !timed_out && started.elapsed() > timeout {
             timed_out = true;
             kill();
+        }
+        if reported.elapsed() >= REPORT {
+            reported = Instant::now();
+            // Not held while reporting, which writes to a socket.
+            let so_far = tail.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            watch(started.elapsed(), &so_far);
         }
         thread::sleep(Duration::from_millis(50));
     };

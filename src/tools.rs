@@ -414,13 +414,15 @@ fn find(
     Ok(cut(names.join("\n")))
 }
 
-fn run_command(
+/// Runs a command to its end, reporting to `watch` meanwhile.
+pub fn run_command(
     command: &str,
     directory: &Path,
     timeout: Duration,
     interrupts: &AtomicUsize,
+    watch: &mut verify::Watch,
 ) -> Result<String, String> {
-    let ran = verify::run_limited(command, directory, interrupts, LIMIT, timeout)
+    let ran = verify::run_watched(command, directory, interrupts, LIMIT, timeout, watch)
         .map_err(|e| e.to_string())?;
     let status = if ran.timed_out {
         format!("timed out after {}s and was stopped", timeout.as_secs())
@@ -468,7 +470,7 @@ pub fn run(
             command,
             directory,
             timeout,
-        } => run_command(&command, &directory, timeout, interrupts),
+        } => run_command(&command, &directory, timeout, interrupts, &mut |_, _| {}),
         // These need the session, which keeps what they make.
         Job::Start { .. } | Job::Attach { .. } => Err("not run here".into()),
     }
@@ -493,9 +495,16 @@ pub fn definitions(files: bool, delegate: bool, hosted: bool) -> Vec<Value> {
         tools.extend([
             tool(
                 "read",
-                "Read a text file with line numbers, or look at an image or PDF. Long \
-                 files come in parts: pass offset (first line) and limit (number \
-                 of lines) for the rest.",
+                if hosted {
+                    "Read a text file in the workspace with line numbers, or look at an \
+                     image or PDF. Long files come in parts: pass offset (first line) \
+                     and limit (number of lines) for the rest. For a file outside the \
+                     workspace or a protected one, use read_outside instead."
+                } else {
+                    "Read a text file with line numbers, or look at an image or PDF. \
+                     Long files come in parts: pass offset (first line) and limit \
+                     (number of lines) for the rest."
+                },
                 &["path"],
                 json!({"path": path, "offset": count, "limit": count}),
             ),

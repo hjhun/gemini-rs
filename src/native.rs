@@ -8,6 +8,7 @@ use crate::process::INTERRUPTS;
 use crate::rules;
 use crate::session::{self, Setup};
 use crate::state;
+use crate::turns;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Write};
@@ -60,8 +61,8 @@ fn session_socket() -> Option<PathBuf> {
 /// The `hook` command: passes what gemini-cli says on to the session and prints
 /// its answer. It never fails, which gemini-cli would show the user.
 pub fn hook() {
-    let answer = || -> Option<Value> {
-        let input: Value = serde_json::from_reader(io::stdin().lock()).ok()?;
+    let input: Value = serde_json::from_reader(io::stdin().lock()).unwrap_or(Value::Null);
+    let ask = || -> Option<Value> {
         let mut stream = UnixStream::connect(session_socket()?).ok()?;
         let message = json!({"jsonrpc": "2.0", "id": 1, "method": "grs/hook", "params": input});
         writeln!(stream, "{message}").ok()?;
@@ -72,7 +73,18 @@ pub fn hook() {
             .get_mut("result")
             .map(Value::take)
     };
-    println!("{}", answer().unwrap_or_else(|| json!({})));
+    let answer = || {
+        ask().unwrap_or_else(|| {
+            // A gemini started by hand lists our commands too, and its model
+            // should not be asked what they mean.
+            match input["prompt"].as_str().and_then(turns::command) {
+                Some(verb) => json!({"decision": "deny",
+                    "reason": format!("/{verb} works in gemini-rs only")}),
+                None => json!({}),
+            }
+        })
+    };
+    println!("{}", answer());
 }
 
 /// File and command tools of gemini-cli that ours replace. Its screen keeps
@@ -120,14 +132,18 @@ impl Transport for NoAgent {
 }
 
 /// gemini-cli owns the terminal and asks the user before a call reaches us. It
-/// does not ask before plain reads, so those must stay inside the workspace.
-pub struct Screen;
+/// does not ask before plain reads, so those must stay inside the workspace,
+/// unless the user started in yolo mode.
+#[derive(Default)]
+pub struct Screen {
+    yolo: bool,
+}
 
 impl Ui for Screen {
     fn agent_text(&mut self, _: &str) {}
     fn notice(&mut self, _: &str) {}
     fn approve(&mut self, request: &ToolRequest) -> bool {
-        request.kind != "read"
+        self.yolo || request.kind != "read"
     }
 }
 
@@ -140,6 +156,11 @@ impl Host {
     }
     pub fn set_on_edit(&mut self, command: Option<String>) {
         self.0.on_edit = command;
+    }
+    /// Lets the plain reading tool go anywhere, as the user asked nothing to be
+    /// asked. gemini-cli does not tell us when the mode is changed later.
+    pub fn set_yolo(&mut self, yolo: bool) {
+        self.0.ui.yolo = yolo;
     }
     /// Has a turn that changed files pass `command`, asking for up to `retries`
     /// fixes.
@@ -217,6 +238,17 @@ fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
     }});
     std::fs::create_dir_all(directory.join("hooks"))?;
     std::fs::write(directory.join("hooks/hooks.json"), hooks.to_string())?;
+    std::fs::create_dir_all(directory.join("commands"))?;
+    for (verb, description) in turns::COMMANDS {
+        std::fs::write(
+            directory.join(format!("commands/{verb}.toml")),
+            format!(
+                "description = {}\nprompt = {}\n",
+                Value::from(description),
+                Value::from(turns::prompt_of(verb))
+            ),
+        )?;
+    }
     let installed = std::fs::read_to_string(record(home))
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
@@ -264,7 +296,11 @@ pub fn run(
             None
         }
     };
-    let mut host = Host(Client::new(NoAgent, Screen, workspace.to_path_buf()));
+    let mut host = Host(Client::new(
+        NoAgent,
+        Screen::default(),
+        workspace.to_path_buf(),
+    ));
     host.0.interrupts = &INTERRUPTS;
     host.0.files = own_tools;
     host.0.hosted = true;

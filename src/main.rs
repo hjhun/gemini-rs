@@ -91,6 +91,10 @@ struct Options {
     remove_extension: bool,
     /// For `doctor`: the screen without a terminal, asking one thing.
     headless_screen: Option<String>,
+    /// The same, with nothing allowed that is not allowed already.
+    headless_ask: Option<String>,
+    /// For `doctor`: the screen on its terminal, asking one thing at once.
+    screen_prompt: Option<String>,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
@@ -115,6 +119,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         classic: false,
         remove_extension: false,
         headless_screen: None,
+        headless_ask: None,
+        screen_prompt: None,
     };
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -149,6 +155,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--classic" => options.classic = true,
             "--remove-extension" => options.remove_extension = true,
             "--headless-screen" => options.headless_screen = Some(value()?),
+            "--headless-ask" => options.headless_ask = Some(value()?),
+            "--screen-prompt" => options.screen_prompt = Some(value()?),
             "--on-edit" => options.on_edit = Some(value()?),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -701,12 +709,19 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
         // Everything allowed, so that every tool is declared to the model.
         args.extend(["-p", prompt, "--approval-mode", "yolo"].map(String::from));
     }
+    if let Some(prompt) = &options.headless_ask {
+        args.extend(["-p", prompt].map(String::from));
+    }
+    if let Some(prompt) = &options.screen_prompt {
+        args.extend(["-i", prompt].map(String::from));
+    }
     let permissions = permissions(workspace)?;
     let setup = setup(options, options.model.clone());
     native::run(&setup, workspace, &args, |host| {
         host.set_check(options.verify.clone());
         host.set_on_edit(options.on_edit.clone());
         host.set_verify(options.verify.clone(), options.retries);
+        host.set_yolo(options.yolo);
         host.set_permissions(permissions);
     })
 }
@@ -722,7 +737,7 @@ fn run(options: Options) -> io::Result<bool> {
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     let on_screen =
         terminal && !options.classic && options.prompt.is_none() && options.parallel.is_none();
-    if on_screen || options.headless_screen.is_some() {
+    if on_screen || options.headless_screen.is_some() || options.headless_ask.is_some() {
         return screen(&options, &workspace);
     }
     if let Some(file) = options.parallel.clone() {
@@ -764,19 +779,19 @@ fn last_turn(command: &str, args: impl Iterator<Item = String>) -> ExitCode {
             dir: &dir,
             workspace: &workspace,
         };
-        let Some(change) = journal.last() else {
-            eprintln!("gemini-rs: nothing to {command} here (needs a git workspace)");
-            return Ok(false);
-        };
-        if undo {
-            let files = snapshot::restore(&workspace, &change.before, &change.after)?.join(", ");
-            println!("restored: {}", sanitize(&files));
-            journal.undone(&format!("The user reverted your last changes to: {files}"))?;
+        let found = if undo {
+            journal.undo_last()?.map(|files| {
+                println!("restored: {}", sanitize(&files));
+            })
         } else {
-            let diff = snapshot::diff(&workspace, &change.before, &change.after)?;
-            print!("{}", sanitize(&diff));
+            journal
+                .diff_last()?
+                .map(|diff| print!("{}", sanitize(&diff)))
+        };
+        if found.is_none() {
+            eprintln!("gemini-rs: nothing to {command} here (needs a git workspace)");
         }
-        Ok(true)
+        Ok(found.is_some())
     });
     match result {
         Ok(true) => ExitCode::SUCCESS,

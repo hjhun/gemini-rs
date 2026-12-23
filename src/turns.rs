@@ -1,7 +1,8 @@
 //! The turns of a session on gemini-cli's screen. gemini-cli's hooks tell when
 //! one begins and ends; the files before and after are kept, so that the user
 //! can look at a turn and undo it from outside the session.
-use crate::snapshot::Snapshot;
+use crate::snapshot::{self, Snapshot};
+use crate::ui::sanitize;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -9,6 +10,30 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
+
+/// What our slash commands send instead of a prompt, before the verb.
+const COMMAND: &str = "gemini-rs:";
+/// The slash commands, and what gemini-cli says of them.
+pub const COMMANDS: [(&str, &str); 2] = [
+    ("diff", "gemini-rs: what the last turn changed"),
+    ("undo", "gemini-rs: put back what the last turn changed"),
+];
+/// Longest diff answered in the session.
+const SHOWN: usize = 200;
+
+/// The text a slash command of ours sends.
+pub fn prompt_of(verb: &str) -> String {
+    format!("{COMMAND}{verb}")
+}
+
+/// The verb, if a prompt is one of our slash commands.
+pub fn command(prompt: &str) -> Option<&'static str> {
+    let sent = prompt.trim().strip_prefix(COMMAND)?;
+    COMMANDS
+        .iter()
+        .find(|(verb, _)| *verb == sent)
+        .map(|(verb, _)| *verb)
+}
 
 /// Turns kept per workspace.
 const KEPT: usize = 20;
@@ -83,11 +108,48 @@ impl Journal<'_> {
         })
     }
 
-    /// Forgets the latest turn and leaves the model a note about it.
-    pub fn undone(&self, note: &str) -> io::Result<()> {
+    /// What the latest turn changed; `None` if no turn is on record.
+    pub fn diff_last(&self) -> io::Result<Option<String>> {
+        self.last()
+            .map(|change| snapshot::diff(self.workspace, &change.before, &change.after))
+            .transpose()
+    }
+
+    /// Puts back the latest turn, leaving the model a note about it. Returns
+    /// the files touched; `None` if no turn is on record.
+    pub fn undo_last(&self) -> io::Result<Option<String>> {
+        let Some(change) = self.last() else {
+            return Ok(None);
+        };
+        let files = snapshot::restore(self.workspace, &change.before, &change.after)?.join(", ");
         let mut turns = Self::turns(&self.entry());
         turns.pop();
-        self.save(turns, note.into())
+        let note = format!("The user reverted your last changes to: {files}");
+        self.save(turns, note.into())?;
+        Ok(Some(files))
+    }
+
+    /// The answer to one of our slash commands.
+    pub fn answer(&self, verb: &str) -> String {
+        let result = match verb {
+            "undo" => self
+                .undo_last()
+                .map(|files| files.map(|files| format!("restored: {files}"))),
+            _ => self.diff_last().map(|diff| {
+                diff.map(|diff| {
+                    let mut lines: Vec<&str> = diff.lines().take(SHOWN + 1).collect();
+                    if lines.len() > SHOWN {
+                        lines[SHOWN] = "... (more: run gemini-rs diff)";
+                    }
+                    lines.join("\n")
+                })
+            }),
+        };
+        sanitize(&match result {
+            Ok(Some(text)) => text,
+            Ok(None) => format!("nothing to {verb} here (needs a git workspace)"),
+            Err(e) => e.to_string(),
+        })
     }
 
     /// The note for the model, which is then spent.

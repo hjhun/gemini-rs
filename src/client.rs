@@ -1,5 +1,5 @@
 use crate::background::Background;
-use crate::mcp::{self, Delegate, Endpoint, MAX_TASKS, SERVER};
+use crate::mcp::{self, Delegate, Endpoint, MAX_TASKS, Progress, SERVER};
 use crate::permissions::{Permissions, Verdict};
 use crate::policy::{Decision, FileDiff, ToolRequest, evaluate, is_protected, relative};
 use crate::snapshot::{self, Snapshot};
@@ -161,6 +161,8 @@ pub struct Client<T, U> {
     pub tools: Option<Endpoint>,
     /// Whether to offer the file and command tools, not only check and delegate.
     pub files: bool,
+    /// Where the call being served reports how far it is.
+    progress: Option<Progress>,
     /// What is known of the turn on gemini-cli's screen.
     pub turn: Turn,
     /// The verification command behind the `check` tool.
@@ -195,6 +197,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
             notes: Vec::new(),
             tools: None,
             files: false,
+            progress: None,
             turn: Turn::default(),
             check: None,
             on_edit: None,
@@ -244,6 +247,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 endpoint.listed = true;
             }
             let message = request.message.clone();
+            self.progress = request.progress();
             let reply = mcp::answer(&message, &offered, |name, args| {
                 // Only what was offered: with gemini-cli's tools ours stay off.
                 if offered.iter().any(|tool| tool["name"] == name) {
@@ -316,6 +320,18 @@ impl<T: Transport, U: Ui> Client<T, U> {
     }
 
     fn turn_begins(&mut self, prompt: &str) -> Value {
+        // Our own slash commands: answered here, without the model.
+        if let Some(verb) = turns::command(prompt) {
+            let text = match &self.turn.journal {
+                Some(dir) => Journal {
+                    dir,
+                    workspace: &self.workspace,
+                }
+                .answer(verb),
+                None => format!("gemini-rs: {verb} is not available here"),
+            };
+            return json!({"decision": "deny", "reason": text});
+        }
         // Our own request for a fix carries on the same turn.
         if self.turn.retried && prompt.starts_with(CHECK_FAILED) {
             return json!({});
@@ -401,7 +417,13 @@ impl<T: Transport, U: Ui> Client<T, U> {
             .clone()
             .ok_or("the user has set no check command")?;
         self.ui.notice(&format!("check: {command}"));
-        let check = verify::run(&command, &self.workspace, self.interrupts)
+        let progress = &mut self.progress;
+        let mut watch = |elapsed, output: &[u8]| {
+            if let Some(progress) = progress {
+                progress.report(elapsed, output);
+            }
+        };
+        let check = verify::run_reporting(&command, &self.workspace, self.interrupts, &mut watch)
             .map_err(|e| format!("the check could not run: {e}"))?;
         let verdict = if check.ok { "passed" } else { "FAILED" };
         Ok(format!("{verdict}\n\n{}", check.output))
@@ -467,6 +489,19 @@ impl<T: Transport, U: Ui> Client<T, U> {
                     .start(&command, &directory, tools::LIMIT)
                     .map_err(|e| e.to_string())?;
                 format!("started in the background with id {id}")
+            }
+            Job::Run {
+                command,
+                directory,
+                timeout,
+            } => {
+                let progress = &mut self.progress;
+                let mut watch = |elapsed, output: &[u8]| {
+                    if let Some(progress) = progress {
+                        progress.report(elapsed, output);
+                    }
+                };
+                tools::run_command(&command, &directory, timeout, self.interrupts, &mut watch)?
             }
             Job::Attach { path, mime } => {
                 self.attachment = Some(tools::attachment(&path, mime)?);
