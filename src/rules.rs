@@ -10,8 +10,20 @@ fn agents_md(workspace: &Path) -> Option<String> {
     if workspace.join("GEMINI.md").exists() {
         return None;
     }
+    instructions(workspace, &workspace.join("AGENTS.md"))
+}
+
+/// The instruction file of a folder below the workspace, with its name:
+/// gemini-cli's own tools would have brought it along.
+pub fn folder_instructions(workspace: &Path, folder: &Path) -> Option<(&'static str, String)> {
+    ["GEMINI.md", "AGENTS.md"]
+        .into_iter()
+        .find_map(|name| Some((name, instructions(workspace, &folder.join(name))?)))
+}
+
+fn instructions(workspace: &Path, file: &Path) -> Option<String> {
     // A link could point at any file of the user's, which would then be sent.
-    let path = workspace.join("AGENTS.md").canonicalize().ok()?;
+    let path = file.canonicalize().ok()?;
     if !path.starts_with(workspace.canonicalize().ok()?) {
         return None;
     }

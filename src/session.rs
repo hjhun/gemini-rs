@@ -3,6 +3,7 @@ use crate::client::{Client, Ui};
 use crate::mcp::{self, Delegate, Endpoint};
 use crate::process::AgentProcess;
 use crate::rules;
+use crate::sandbox;
 use crate::subagent;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -90,6 +91,7 @@ fn spawn<U: Ui>(
     }
     client.interrupts = interrupts;
     client.files = setup.own_tools;
+    client.instructions = setup.own_tools && setup.rules;
     if !setup.own_tools && setup.rules {
         client.preamble = rules::guidance(workspace, &home);
     }
@@ -116,6 +118,11 @@ pub fn open<U: Ui>(
     let mut client = spawn(setup, workspace, ui(), interrupts)?;
     let loaded = client.tools.as_ref().is_some_and(|t| t.listed);
     if setup.own_tools && !loaded {
+        if sandbox::enabled() {
+            return Err(io::Error::other(
+                "gemini did not load gemini-rs's tools, and its own are not sandboxed",
+            ));
+        }
         client.ui.notice(
             "gemini did not load gemini-rs's tools (untrusted folder, or MCP turned \
              off); using its built-in tools",

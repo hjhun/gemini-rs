@@ -1,9 +1,12 @@
 use gemini_rs::client::{Access, Client};
 use gemini_rs::commands::{self, Command};
+use gemini_rs::eval;
 use gemini_rs::parallel::{self, Parallel};
 use gemini_rs::permissions::{self, Permissions};
 use gemini_rs::process::{self, AgentProcess, INTERRUPTS};
+use gemini_rs::review;
 use gemini_rs::rules;
+use gemini_rs::sandbox;
 use gemini_rs::session::{self, Setup};
 use gemini_rs::thinking::{self, Outcome};
 use gemini_rs::turns::Journal;
@@ -29,6 +32,9 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
                          prints ours, to start ~/.gemini-rs/system.md from
   doctor                 check that this gemini-cli still works with gemini-rs
                          (no sign-in or network; takes --agent-path)
+  eval                   have a few checkable tasks done and say which passed,
+                         to compare versions or models (needs sign-in; takes
+                         --model, --agent-path, --keep, --no-rules, ...)
   diff, undo             show or revert what the last turn on the screen changed
                          (in gemini, type !gemini-rs undo; takes --cwd)
       --no-relay         let gemini read the terminal itself; the relay holds an
@@ -48,6 +54,9 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
   -y, --yolo             run every call without asking; deny rules still hold
       --verify <cmd>     after a turn that changes something, this must pass
       --retries <n>      fixes to ask for when it fails (default: 3)
+      --sandbox          run commands under bwrap: only the workspace and /tmp
+                         can be written and there is no network; see
+                         \"sandbox\" in permissions.json
       --no-rules         do not add gemini-rs's working rules
       --no-subagents     do not give the model the delegate tool
       --gemini-tools     keep gemini-cli's own tools and system prompt
@@ -98,6 +107,7 @@ struct Options {
     own_tools: bool,
     on_edit: Option<String>,
     classic: bool,
+    sandbox: bool,
     /// Pass typing on to gemini's screen ourselves.
     relay: bool,
     remove_extension: bool,
@@ -130,6 +140,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         own_tools: true,
         on_edit: None,
         classic: false,
+        sandbox: false,
         relay: true,
         remove_extension: false,
         headless_screen: None,
@@ -168,6 +179,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--verbose" => options.verbose = true,
             "--gemini-tools" => options.own_tools = false,
             "--classic" => options.classic = true,
+            "--sandbox" => options.sandbox = true,
             "--no-relay" => options.relay = false,
             "--remove-extension" => options.remove_extension = true,
             "--headless-screen" => options.headless_screen = Some(value()?),
@@ -357,9 +369,6 @@ fn parallel(
     Ok(success)
 }
 
-/// Largest diff handed to the reviewer.
-const REVIEW_LIMIT: usize = 60_000;
-
 /// What the last turn that changed files started and ended with.
 type Change = (snapshot::Snapshot, snapshot::Snapshot);
 
@@ -391,22 +400,12 @@ fn review(
     model: Option<&str>,
     focus: Option<&str>,
 ) -> io::Result<Option<String>> {
-    let now = snapshot::take(workspace)?;
-    let (mut diff, omitted) = snapshot::review_diff(workspace, &snapshot::head(workspace)?, &now)?;
-    if !omitted.is_empty() {
-        eprintln!(
-            "gemini-rs: not sent for review: {}",
-            sanitize(&omitted.join(", "))
-        );
-    }
-    if diff.is_empty() {
+    let Some(request) = review::request(workspace, focus)? else {
         eprintln!("gemini-rs: nothing uncommitted to review");
         return Ok(None);
-    }
-    if let Some((end, _)) = diff.char_indices().nth(REVIEW_LIMIT) {
-        diff.truncate(end);
-        diff.push_str("\n(diff cut off here; read the files for the rest)\n");
-        eprintln!("gemini-rs: the diff is long, only its start is sent");
+    };
+    for note in &request.notes {
+        eprintln!("gemini-rs: {}", sanitize(note));
     }
     process::catch_interrupts();
     INTERRUPTS.store(0, Ordering::SeqCst);
@@ -417,16 +416,7 @@ fn review(
     };
     let mut reviewer = session::open(&setup, workspace, TerminalUi::reviewer, &INTERRUPTS)?;
     reviewer.set_mode("plan")?;
-    let focus = focus.map_or(String::new(), |f| {
-        format!("Pay particular attention to: {f}\n")
-    });
-    let stop = reviewer.prompt(&format!(
-        "Review the change below. You did not write it. Read the surrounding code \
-         as needed; change nothing. Report only real defects: bugs, unhandled \
-         failures, broken compatibility, missing tests. Give file and line and a \
-         concrete failing case for each, most severe first. If there are none, say \
-         so.\n{focus}\n```diff\n{diff}\n```"
-    ));
+    let stop = reviewer.prompt(&request.prompt);
     reviewer.ui.finish();
     let stop = stop?;
     if stop != "end_turn" {
@@ -742,6 +732,29 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
     })
 }
 
+/// Turns the sandbox on, if the command line or the user's file asks for it.
+fn sandbox(options: &Options, workspace: &Path) -> io::Result<()> {
+    let file = Permissions::load(&permissions::user_file(), workspace)?.sandbox;
+    let Some(mut settings) = file.or_else(|| options.sandbox.then(Default::default)) else {
+        return Ok(());
+    };
+    if !options.own_tools {
+        return Err(io::Error::other(
+            "the sandbox holds only gemini-rs's commands, so it cannot go with --gemini-tools",
+        ));
+    }
+    if options.parallel.is_some() {
+        // Where the tasks of --parallel work.
+        let worktrees = state::dir().join("worktrees");
+        std::fs::create_dir_all(&worktrees)?;
+        settings.writable.push(worktrees);
+    }
+    let network = if settings.network { "with" } else { "without" };
+    sandbox::enable(settings, workspace)?;
+    eprintln!("gemini-rs: commands run sandboxed, {network} network");
+    Ok(())
+}
+
 fn run(options: Options) -> io::Result<bool> {
     if options.remove_extension {
         native::remove_extension(&options.agent)?;
@@ -750,6 +763,7 @@ fn run(options: Options) -> io::Result<bool> {
     }
     thinking_level(options.thinking.as_deref())?;
     let workspace = options.cwd.canonicalize()?;
+    sandbox(&options, &workspace)?;
     process::catch_interrupts();
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
     let on_screen =
@@ -903,6 +917,37 @@ fn doctor(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// `eval`: the options it takes are passed on to every run.
+fn evaluate(mut args: impl Iterator<Item = String>) -> ExitCode {
+    let (mut options, mut keep) = (Vec::new(), false);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--keep" => keep = true,
+            "--no-rules" | "--no-subagents" | "--gemini-tools" => options.push(arg),
+            "--model" | "--agent-path" => match args.next() {
+                Some(value) => options.extend([arg, value]),
+                None => {
+                    eprintln!("{arg} needs a value");
+                    return ExitCode::from(2);
+                }
+            },
+            _ => {
+                eprintln!("unknown argument: {arg}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    process::catch_interrupts();
+    match eval::run(&options, keep) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("gemini-rs: {}", sanitize(&error.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut args = std::env::args().skip(1).peekable();
     // Started by gemini-cli to reach our tools.
@@ -931,6 +976,9 @@ fn main() -> ExitCode {
     }
     if args.next_if(|a| a == "doctor").is_some() {
         return doctor(args);
+    }
+    if args.next_if(|a| a == "eval").is_some() {
+        return evaluate(args);
     }
     let options = match parse(args) {
         Ok(Some(options)) => options,

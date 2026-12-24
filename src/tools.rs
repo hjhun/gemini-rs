@@ -1,5 +1,6 @@
 //! gemini-rs's own file and command tools. gemini-cli runs the model; what the
 //! model does to the machine happens here.
+use crate::guard;
 use crate::policy::{self, FileDiff, ToolRequest};
 use crate::verify;
 use regex::Regex;
@@ -155,6 +156,17 @@ fn current(path: &Path) -> Result<String, String> {
     Ok(content)
 }
 
+/// Refuses content that stands for code it leaves out.
+fn complete(old: &str, new: &str) -> Result<(), String> {
+    match guard::left_out(old, new) {
+        Some(line) => Err(format!(
+            "{line:?} stands for code that is left out; write the code itself, or \
+             change less of the file with edit"
+        )),
+        None => Ok(()),
+    }
+}
+
 fn write_call(shown: &str, path: PathBuf, old: String, new: String) -> Call {
     let mut request = request("edit", format!("edit {shown}"), &path);
     request.diffs.push(FileDiff {
@@ -224,6 +236,7 @@ pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, Strin
             } else {
                 String::new()
             };
+            complete(&old, &content)?;
             let content = like(&old, content);
             Ok(write_call(&shown, path, old, content))
         }
@@ -231,6 +244,7 @@ pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, Strin
             text(args, "path")?;
             let (from, to) = (text(args, "old_string")?, text(args, "new_string")?);
             let old = current(&path)?;
+            complete(&from, &to)?;
             let (from, to) = (like(&old, from), like(&old, to));
             let found = if from.is_empty() {
                 0
@@ -239,7 +253,13 @@ pub fn prepare(name: &str, args: &Value, workspace: &Path) -> Result<Call, Strin
             };
             let all = args["replace_all"].as_bool().unwrap_or(false);
             match found {
-                0 => Err("old_string was not found; read the file again".into()),
+                0 => Err(match guard::close(&old, &from) {
+                    Some(lines) => format!(
+                        "old_string was not found. It differs, perhaps only in whitespace, \
+                         from {lines}Copy it exactly."
+                    ),
+                    None => "old_string was not found; read the file again".into(),
+                }),
                 n if n > 1 && !all => Err(format!(
                     "old_string occurs {n} times; include more lines or set replace_all"
                 )),
@@ -293,17 +313,30 @@ pub fn cut(mut text: String) -> String {
     text
 }
 
-fn read(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
+/// Part of a file as the model is shown it.
+pub struct Part {
+    pub text: String,
+    pub content: String,
+    /// The last line shown in full.
+    pub last: usize,
+}
+
+pub fn read(path: &Path, offset: usize, limit: usize) -> Result<Part, String> {
     let content = current(path)?;
     let total = content.lines().count();
     let mut out = String::new();
     let mut next = None;
     // Counted in characters: in bytes, Korean text would get a third as far.
     let mut shown = 0;
+    let (mut last, mut clipped) = (offset - 1, false);
     for (index, line) in content.lines().enumerate().skip(offset - 1) {
         if index + 1 >= offset.saturating_add(limit) || shown > LIMIT {
             next = Some(index + 1);
             break;
+        }
+        clipped |= line.chars().nth(LINE).is_some();
+        if !clipped {
+            last = index + 1;
         }
         let line: String = line.chars().take(LINE).collect();
         let line = format!("{}\t{line}\n", index + 1);
@@ -313,7 +346,11 @@ fn read(path: &Path, offset: usize, limit: usize) -> Result<String, String> {
     if let Some(next) = next {
         out += &format!("({total} lines in all; continue with offset={next})\n");
     }
-    Ok(out)
+    Ok(Part {
+        text: out,
+        content,
+        last,
+    })
 }
 
 fn list(path: &Path) -> Result<String, String> {
@@ -460,7 +497,7 @@ pub fn run(
             path,
             offset,
             limit,
-        } => read(&path, offset, limit),
+        } => read(&path, offset, limit).map(|part| part.text),
         Job::List(path) => list(&path),
         Job::Search {
             root,
@@ -547,7 +584,8 @@ pub fn definitions(files: bool, delegate: bool, hosted: bool) -> Vec<Value> {
             ),
             tool(
                 "write",
-                "Create a file or replace its whole content. Prefer edit for changes.",
+                "Create a file or replace its whole content. A file that exists must have \
+                 been read whole first. Prefer edit for changes.",
                 &["path", "content"],
                 json!({"path": path, "content": word}),
             ),
@@ -600,6 +638,28 @@ pub fn definitions(files: bool, delegate: bool, hosted: bool) -> Vec<Value> {
              conversation, so each task must say all it needs.",
             &["tasks"],
             json!({"tasks": {"type": "array", "items": word, "minItems": 1, "maxItems": 4}}),
+        ));
+    }
+    tools.push(tool(
+        "plan",
+        "Keep your list for work of more than a couple of steps: the user's \
+         requirements and the steps with their status. It is repeated to you, so \
+         that a long task loses nothing. Each list given replaces the earlier one.",
+        &[],
+        json!({"requirements": {"type": "array", "items": word},
+               "steps": {"type": "array", "items": {"type": "object",
+                   "properties": {"text": word,
+                       "status": {"type": "string", "enum": ["todo", "doing", "done"]}},
+                   "required": ["text", "status"]}}}),
+    ));
+    if delegate {
+        tools.push(tool(
+            "review",
+            "Have a session that has not seen this conversation review the \
+             uncommitted changes, and get its findings. Check each one before \
+             acting on it.",
+            &[],
+            json!({"focus": word}),
         ));
     }
     tools

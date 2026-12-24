@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::Command;
 
-const OURS: [&str; 10] = [
+const OURS: [&str; 11] = [
     "read",
     "list",
     "search",
@@ -18,6 +18,7 @@ const OURS: [&str; 10] = [
     "process_output",
     "stop_process",
     "check",
+    "plan",
 ];
 
 fn request(extra: &[&str], missing: &str, prompt: &str) -> Value {

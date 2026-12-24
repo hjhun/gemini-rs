@@ -482,3 +482,11 @@ fn yolo_refuses_what_it_cannot_cover() {
         assert!(error.contains("-y cannot"), "{error}");
     }
 }
+
+#[test]
+fn the_sandbox_does_not_go_with_geminis_own_tools() {
+    let out = run(&["--sandbox", "--gemini-tools", "-p", "go"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(said.contains("--gemini-tools"), "{said}");
+}

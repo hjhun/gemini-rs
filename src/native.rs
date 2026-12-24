@@ -7,6 +7,7 @@ use crate::policy::ToolRequest;
 use crate::process::INTERRUPTS;
 use crate::relay::Relay;
 use crate::rules;
+use crate::sandbox;
 use crate::session::{self, Setup};
 use crate::state;
 use crate::turns;
@@ -106,7 +107,7 @@ fn allowed() -> String {
 [[rule]]
 mcpName = "{SERVER}"
 toolName = ["read", "list", "search", "find_files", "process_output",
-  "stop_process", "check", "delegate"]
+  "stop_process", "check", "plan", "delegate", "review"]
 decision = "allow"
 priority = 100
 
@@ -242,6 +243,18 @@ fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
     std::fs::create_dir_all(directory.join("hooks"))?;
     std::fs::write(directory.join("hooks/hooks.json"), hooks.to_string())?;
     std::fs::create_dir_all(directory.join("commands"))?;
+    // The model's to answer, unlike the commands below.
+    std::fs::write(
+        directory.join("commands/review.toml"),
+        format!(
+            "description = {}\nprompt = {}\n",
+            Value::from("gemini-rs: have a fresh session review the uncommitted changes"),
+            Value::from(format!(
+                "Call mcp_{SERVER}_review, check each finding against the code, and tell me \
+                 which hold. Change nothing yet. {{{{args}}}}"
+            ))
+        ),
+    )?;
     for (verb, description) in turns::COMMANDS {
         std::fs::write(
             directory.join(format!("commands/{verb}.toml")),
@@ -294,6 +307,8 @@ pub fn run(
     let mut own_tools = setup.own_tools;
     let endpoint = match ensure_extension(&setup.agent, &home) {
         Ok(()) => Some(Endpoint::open()?),
+        // Its own commands would run outside the sandbox.
+        Err(error) if sandbox::enabled() => return Err(error),
         Err(error) => {
             eprintln!("gemini-rs: {error}\ngemini-rs: starting gemini with its own tools only");
             own_tools = false;
@@ -307,6 +322,7 @@ pub fn run(
     ));
     host.0.interrupts = &INTERRUPTS;
     host.0.files = own_tools;
+    host.0.instructions = setup.rules;
     host.0.hosted = true;
     host.0.turn.journal = Some(state::dir());
     if setup.delegate {

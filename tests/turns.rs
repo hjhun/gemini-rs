@@ -130,6 +130,7 @@ fn a_turn_can_be_looked_at_and_undone_afterwards() {
             after(12),
             before(20, "two"),
             write(21, "b.txt", "new\n"),
+            call(900, "read", json!({"path": "a.txt"})),
             write(22, "a.txt", "second\n"),
             // No AfterAgent: the user pressed Esc.
         ],
@@ -168,7 +169,12 @@ fn undo_leaves_the_users_later_changes_alone() {
     start(
         &dir,
         "",
-        &[before(10, "one"), write(11, "a.txt", "model\n"), after(12)],
+        &[
+            before(10, "one"),
+            call(899, "read", json!({"path": "a.txt"})),
+            write(11, "a.txt", "model\n"),
+            after(12),
+        ],
     );
     fs::write(dir.join("ws/a.txt"), "mine\n").unwrap();
     let (out, ok) = ask(&dir, "undo");
@@ -186,10 +192,12 @@ fn a_turn_that_changed_files_has_to_pass_the_check() {
             before(10, "nothing to do"),
             after(11),
             before(20, "work"),
+            call(901, "read", json!({"path": "a.txt"})),
             write(21, "a.txt", "one\n"),
             after(22),
             // gemini-cli sends the reason back as the next prompt.
             before(23, "The check run after your changes failed. ..."),
+            call(902, "read", json!({"path": "a.txt"})),
             write(24, "a.txt", "two\n"),
             after(25),
         ],
@@ -223,6 +231,7 @@ fn a_hook_reaches_the_session_even_without_the_variable() {
         &[
             // gemini-cli strips variables from hooks in CI.
             "sh env -u GEMINI_RS_SOCKET \"$command\" hook <hook.json >hook.out".into(),
+            call(903, "read", json!({"path": "a.txt"})),
             write(11, "a.txt", "changed\n"),
         ],
     );
@@ -328,6 +337,7 @@ fn slash_commands_show_and_undo_a_turn_without_asking_the_model() {
         "",
         &[
             before(10, "one"),
+            call(904, "read", json!({"path": "a.txt"})),
             write(11, "a.txt", "model\n"),
             after(12),
             before(13, "gemini-rs:diff"),
@@ -449,4 +459,91 @@ fn an_empty_reply_after_a_tool_call_is_asked_for_once() {
     for id in [14, 21, 32] {
         assert!(result(&dir, id)["decision"].is_null(), "{id}");
     }
+}
+
+fn sent_back(dir: &Path, id: u64) -> String {
+    let answer = result(dir, id);
+    match answer["decision"].as_str() {
+        Some("deny") => answer["reason"].as_str().unwrap().into(),
+        _ => String::new(),
+    }
+}
+
+fn run(id: u64, command: &str) -> String {
+    call(id, "run_command", json!({"command": command}))
+}
+
+#[test]
+fn code_changed_and_never_built_is_sent_back_once() {
+    let dir = workspace("gate");
+    fs::write(dir.join("ws/Cargo.toml"), "[package]\n").unwrap();
+    start(
+        &dir,
+        "",
+        &[
+            before(10, "change it"),
+            write(11, "x.rs", "fn main() {}\n"),
+            run(12, "cat x.rs"),
+            after(13),
+            before(
+                14,
+                "[gemini-rs] You changed code and have not built or tested it. ...",
+            ),
+            after(15),
+            // Built this time.
+            before(20, "again"),
+            write(21, "x.rs", "fn main() { }\n"),
+            run(22, "true"),
+            after(23),
+            // Only words changed.
+            before(30, "docs"),
+            write(31, "notes.md", "text\n"),
+            after(32),
+        ],
+    );
+    let reason = sent_back(&dir, 13);
+    assert!(reason.contains("built or tested"), "{reason}");
+    assert!(reason.contains("cargo test"), "{reason}");
+    for id in [15, 23, 32] {
+        assert_eq!(sent_back(&dir, id), "", "{id}");
+    }
+}
+
+#[test]
+fn what_is_left_to_do_comes_back_with_the_next_prompt() {
+    let dir = workspace("plan");
+    let plan = |id, status: &str| {
+        call(
+            id,
+            "plan",
+            json!({"requirements": ["keep the ABI"],
+                   "steps": [{"text": "write the parser", "status": status}]}),
+        )
+    };
+    let mut lines = vec![
+        before(10, "make a parser, and keep the ABI"),
+        plan(11, "doing"),
+        before(12, "go on"),
+    ];
+    // Enough calls for the reminder that survives a compressed history.
+    lines.extend((100..114).map(|id| call(id, "list", json!({}))));
+    lines.extend([plan(20, "done"), before(21, "thanks")]);
+    start(&dir, "", &lines);
+    let context = |id| {
+        result(&dir, id)["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let open = context(12);
+    assert!(
+        open.contains("write the parser") && open.contains("keep the ABI"),
+        "{open}"
+    );
+    let reminded = (100..114)
+        .map(|id| text(&dir, id))
+        .filter(|t| t.contains("make a parser"))
+        .count();
+    assert_eq!(reminded, 1);
+    assert!(!context(21).contains("write the parser"), "{}", context(21));
 }

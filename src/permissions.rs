@@ -4,6 +4,7 @@
 //! may only deny: whoever can write to the repository must not be able to run
 //! anything without the user being asked.
 use crate::policy::{self, ToolRequest};
+use crate::sandbox::Settings;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::fs;
@@ -19,6 +20,8 @@ pub struct Permissions {
     deny: Vec<String>,
     /// Whether `DEFAULTS` apply.
     defaults: bool,
+    /// How to sandbox commands, if the user wants that.
+    pub sandbox: Option<Settings>,
     /// Set when the repository tried to allow something.
     pub ignored_allow: bool,
 }
@@ -163,12 +166,16 @@ fn single(line: &str) -> bool {
 
 impl Permissions {
     pub fn load(user: &Path, workspace: &Path) -> io::Result<Self> {
-        let map = object(user, &["allow", "deny", "projects", "defaults"])?;
+        let map = object(user, &["allow", "deny", "projects", "defaults", "sandbox"])?;
         let defaults = match map.get("defaults") {
             None => true,
             Some(value) => value
                 .as_bool()
                 .ok_or_else(|| invalid(user, "defaults must be true or false"))?,
+        };
+        let sandbox = match map.get("sandbox") {
+            None => None,
+            Some(value) => Settings::from_json(value).map_err(|why| invalid(user, why))?,
         };
         let mut allow = patterns(user, &map, "allow")?;
         let mut deny = patterns(user, &map, "deny")?;
@@ -191,6 +198,7 @@ impl Permissions {
             allow,
             deny,
             defaults,
+            sandbox,
             ignored_allow: project.contains_key("allow"),
         })
     }

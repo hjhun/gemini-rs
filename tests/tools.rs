@@ -284,6 +284,7 @@ fn a_file_with_crlf_line_ends_can_be_edited_and_keeps_them() {
     let mut c = session(&ws, true);
     let file = ws.join("w.txt");
     fs::write(&file, "one\r\ntwo\r\nthree\r\n").unwrap();
+    call(&mut c, "read", json!({"path": "w.txt"})).unwrap();
     let edit = json!({"path": "w.txt", "old_string": "one\ntwo", "new_string": "1\n2\nand"});
     call(&mut c, "edit", edit).unwrap();
     assert_eq!(
@@ -434,4 +435,125 @@ fn a_long_korean_file_is_read_by_characters_not_bytes() {
     let mut c = session(&ws, true);
     let out = call(&mut c, "read", json!({"path": "k.txt"})).unwrap();
     assert!(!out.contains("continue with offset"), "{}", out.len());
+}
+
+#[test]
+fn a_shorthand_for_left_out_code_is_not_written() {
+    let ws = dir("omission");
+    let mut c = session(&ws, true);
+    let edit = json!({"path": "src/a.c", "old_string": "int two;",
+                      "new_string": "int 2;\n// ... rest of code ...\n"});
+    let refused = call(&mut c, "edit", edit).unwrap_err();
+    assert!(refused.contains("rest of code ..."), "{refused}");
+    let whole = json!({"path": "new.c", "content": "int a;\n(unchanged methods ...)\n"});
+    assert!(call(&mut c, "write", whole).is_err());
+    assert!(!ws.join("new.c").exists());
+    assert!(c.ui.asked.is_empty());
+    // What the file already says may be written back.
+    fs::write(ws.join("doc.txt"), "// rest of code ...\nold\n").unwrap();
+    let kept = json!({"path": "doc.txt", "old_string": "// rest of code ...\nold",
+                      "new_string": "// rest of code ...\nnew"});
+    call(&mut c, "edit", kept).unwrap();
+    call(
+        &mut c,
+        "write",
+        json!({"path": "p.py", "content": "print('loading...')\n"}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_file_is_overwritten_only_after_the_whole_of_it_was_read() {
+    let ws = dir("overwrite");
+    let mut c = session(&ws, true);
+    let write = json!({"path": "src/a.c", "content": "int z;\n"});
+    let unread = call(&mut c, "write", write.clone()).unwrap_err();
+    assert!(unread.contains("read"), "{unread}");
+    assert!(c.ui.asked.is_empty());
+    call(&mut c, "read", json!({"path": "src/a.c", "limit": 1})).unwrap();
+    assert!(call(&mut c, "write", write.clone()).is_err(), "only a part");
+    call(&mut c, "read", json!({"path": "src/a.c", "offset": 2})).unwrap();
+    // The user changes it in the meantime.
+    fs::write(ws.join("src/a.c"), "int mine;\n").unwrap();
+    assert!(
+        call(&mut c, "write", write.clone()).is_err(),
+        "changed since"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("src/a.c")).unwrap(),
+        "int mine;\n"
+    );
+    call(&mut c, "read", json!({"path": "./src/a.c"})).unwrap();
+    call(&mut c, "write", write).unwrap();
+    // What it wrote itself it knows.
+    call(
+        &mut c,
+        "write",
+        json!({"path": "src/a.c", "content": "int y;\n"}),
+    )
+    .unwrap();
+    let edit = json!({"path": "src/a.c", "old_string": "y", "new_string": "x"});
+    call(&mut c, "edit", edit).unwrap();
+    call(
+        &mut c,
+        "write",
+        json!({"path": "src/a.c", "content": "int w;\n"}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_edit_that_misses_shows_the_lines_that_come_close() {
+    let ws = dir("close");
+    fs::write(ws.join("b.c"), "int f() {\n\t\treturn  1;\n}\n").unwrap();
+    let mut c = session(&ws, true);
+    let edit = json!({"path": "b.c", "old_string": "int f() {\n    return 1;\n}",
+                      "new_string": "x"});
+    let missed = call(&mut c, "edit", edit).unwrap_err();
+    assert!(missed.contains("not found"), "{missed}");
+    assert!(
+        missed.contains("lines 1-3") && missed.contains("\t\treturn  1;"),
+        "{missed}"
+    );
+    let nothing = json!({"path": "b.c", "old_string": "class Zed", "new_string": "x"});
+    let missed = call(&mut c, "edit", nothing).unwrap_err();
+    assert!(!missed.contains("lines "), "{missed}");
+}
+
+#[test]
+fn a_folders_own_instructions_come_with_the_first_look_into_it() {
+    let ws = dir("nested");
+    fs::create_dir_all(ws.join("src/net/tcp")).unwrap();
+    fs::write(ws.join("AGENTS.md"), "root rule\n").unwrap();
+    fs::write(ws.join("src/net/AGENTS.md"), "use big endian\n").unwrap();
+    fs::write(ws.join("src/net/tcp/GEMINI.md"), "never block\n").unwrap();
+    fs::write(ws.join("src/net/tcp/AGENTS.md"), "not this one\n").unwrap();
+    fs::write(ws.join("src/net/tcp/c.c"), "int c;\n").unwrap();
+    let mut c = session(&ws, true);
+    c.instructions = true;
+    let read = call(&mut c, "read", json!({"path": "src/net/tcp/c.c"})).unwrap();
+    assert!(
+        read.contains("use big endian") && read.contains("never block"),
+        "{read}"
+    );
+    assert!(
+        !read.contains("root rule") && !read.contains("not this one"),
+        "{read}"
+    );
+    let again = call(&mut c, "list", json!({"path": "src/net"})).unwrap();
+    assert!(!again.contains("big endian"), "{again}");
+    // Turned off with the rules.
+    let mut c = session(&ws, true);
+    let read = call(&mut c, "read", json!({"path": "src/net/tcp/c.c"})).unwrap();
+    assert!(!read.contains("big endian"), "{read}");
+}
+
+#[test]
+fn instructions_that_lead_outside_the_workspace_are_not_sent() {
+    let ws = dir("nested-link");
+    std::os::unix::fs::symlink(ws.join("../outside.txt"), ws.join("src/AGENTS.md")).unwrap();
+    let mut c = session(&ws, true);
+    c.instructions = true;
+    let read = call(&mut c, "read", json!({"path": "src/a.c"})).unwrap();
+    assert!(!read.contains("elsewhere"), "{read}");
 }

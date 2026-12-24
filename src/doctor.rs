@@ -26,7 +26,7 @@ const PROBE: &str = "probe.txt";
 const LIMIT: Duration = Duration::from_secs(90);
 
 /// Tools every session of ours must offer.
-const OURS: [&str; 10] = [
+const OURS: [&str; 11] = [
     "read",
     "list",
     "search",
@@ -37,6 +37,7 @@ const OURS: [&str; 10] = [
     "process_output",
     "stop_process",
     "check",
+    "plan",
 ];
 
 /// Tools of gemini-cli that gemini-rs knowingly leaves in place. Anything else
@@ -454,6 +455,39 @@ fn check_rules(agent: &Path) -> io::Result<Vec<Finding>> {
     ])
 }
 
+/// Whether a command of the model's is held in the workspace under --sandbox.
+fn check_sandbox(agent: &Path) -> io::Result<Vec<Finding>> {
+    let sandbox = Sandbox::new("sandbox")?;
+    let rules = sandbox.0.join("home/.config/gemini-rs");
+    fs::create_dir_all(&rules)?;
+    fs::write(rules.join("permissions.json"), r#"{"allow": ["touch *"]}"#)?;
+    let outside = sandbox.0.join("escaped");
+    let api = FakeApi::scripted(vec![
+        ("run_command", json!({"command": "touch inside-file"})),
+        (
+            "run_command",
+            json!({"command": format!("touch {}", outside.display())}),
+        ),
+    ])?;
+    let how = ["--sandbox", "--headless-ask", "go"];
+    let output = finish(
+        sandbox.gemini_rs(agent, api.url(), &how)?,
+        &sandbox.0.join("log"),
+    )?;
+    Ok(vec![
+        finding(
+            sandbox.workspace().join("inside-file").exists(),
+            "a sandboxed command writes in the workspace",
+            format!("nothing was written under the sandbox\n{output}"),
+        ),
+        finding(
+            !outside.exists(),
+            "and nowhere else",
+            "a sandboxed command wrote outside the workspace".into(),
+        ),
+    ])
+}
+
 /// What gemini-cli shows on the terminal it was given.
 type Shown = Arc<Mutex<Vec<u8>>>;
 
@@ -629,6 +663,11 @@ pub fn run(agent: &str) -> io::Result<bool> {
     fine &= report(check_rules(&agent)?);
     println!("on a terminal:");
     fine &= report(check_terminal(&agent)?);
+    println!("sandbox (only with --sandbox):");
+    match crate::sandbox::usable(&std::env::temp_dir()) {
+        Ok(()) => fine &= report(check_sandbox(&agent)?),
+        Err(e) => println!("  --    {}", crate::ui::sanitize(&e.to_string())),
+    }
     if !fine {
         println!(
             "\ngemini-rs and this gemini-cli do not fit. Until gemini-rs is updated, \

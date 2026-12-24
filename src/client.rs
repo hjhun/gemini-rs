@@ -1,12 +1,16 @@
 use crate::background::Background;
+use crate::guard::Seen;
+use crate::ledger::{Ledger, only_looks};
 use crate::mcp::{self, Delegate, Endpoint, MAX_TASKS, Progress, SERVER};
 use crate::permissions::{Permissions, Verdict};
 use crate::policy::{Decision, FileDiff, ToolRequest, evaluate, is_protected, relative};
+use crate::review;
 use crate::snapshot::{self, Snapshot};
 use crate::tools::Job;
 use crate::turns::{self, Change, Journal};
-use crate::{tools, verify};
+use crate::{rules, tools, verify};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
@@ -41,6 +45,12 @@ const REMINDER: &str = "[gemini-rs] State only what you have read or run in this
 const NO_REPLY: &str = "[no response text]";
 const EMPTY_REPLY: &str = "Your last reply was empty.";
 const CHECK_FAILED: &str = "The check run after your changes failed.";
+pub const UNVERIFIED: &str = "[gemini-rs] You changed code and have not built or tested it.";
+/// Calls between two reminders of what was asked, for work long enough to have
+/// its history summarised.
+const REMIND_EVERY: u32 = 15;
+/// Files that are nothing to build or test.
+const PROSE: [&str; 4] = ["md", "txt", "rst", "adoc"];
 
 /// The turn on gemini-cli's screen, as its hooks tell of it.
 #[derive(Default)]
@@ -64,8 +74,22 @@ pub struct Turn {
     nudged: bool,
     attempts: u32,
     retried: bool,
+    /// Whether code has changed with nothing run since.
+    pub unverified: bool,
+    /// Whether this turn has been sent back for that.
+    gated: bool,
+    /// Tool calls of the session, for the reminders.
+    calls: u32,
     /// Whether a tool of ours has been called.
     pub called: bool,
+}
+
+impl Turn {
+    /// Forgets what the last prompt left unverified.
+    pub fn reset_gate(&mut self) {
+        self.unverified = false;
+        self.gated = false;
+    }
 }
 
 /// What runs without asking. gemini-cli itself stays in `default` or `plan`, so
@@ -189,6 +213,12 @@ pub struct Client<T, U> {
     /// An image or PDF that goes along with the current tool result.
     attachment: Option<Value>,
     pub permissions: Permissions,
+    /// Whether instruction files in folders go along with what is found there.
+    pub instructions: bool,
+    /// The folders whose instructions have gone along already.
+    told: HashSet<PathBuf>,
+    seen: Seen,
+    pub ledger: Ledger,
     /// Silence during a turn that is worth telling the user about.
     pub quiet: Duration,
     /// The call that keeps being refused or failing, and how many times.
@@ -219,6 +249,10 @@ impl<T: Transport, U: Ui> Client<T, U> {
             background: Background::default(),
             attachment: None,
             permissions: Permissions::default(),
+            instructions: false,
+            told: HashSet::new(),
+            seen: Seen::default(),
+            ledger: Ledger::default(),
             quiet: QUIET,
             stuck: (String::new(), 0),
             running: String::new(),
@@ -299,7 +333,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
         let (transcript, interrupts) = (self.turn.transcript.clone(), self.interrupts);
         let result = turns::while_watching(transcript.as_deref(), interrupts, || match name {
             "check" => self.run_check(),
+            "plan" => self.ledger.plan(args),
             "delegate" => self.run_delegate(args),
+            "review" => self.run_review(args),
             // Only about what the user already approved.
             "process_output" => {
                 let id = args["id"].as_u64().unwrap_or_default();
@@ -314,6 +350,15 @@ impl<T: Transport, U: Ui> Client<T, U> {
         // A helper may have edited, whatever it says of itself.
         self.turn.changed |= name == "delegate";
         self.record_turn();
+        self.turn.calls += 1;
+        let result = result.map(|mut text| {
+            if self.turn.calls.is_multiple_of(REMIND_EVERY)
+                && let Some(reminder) = self.ledger.reminder()
+            {
+                text += &format!("\n\n[gemini-rs reminder]\n{reminder}");
+            }
+            text
+        });
         match result {
             Ok(text) => (text, false),
             Err(text) => (text, true),
@@ -323,6 +368,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
     /// One of gemini-cli's hooks, at the start and end of a turn. Returns what
     /// the hook prints.
     fn hook(&mut self, input: &Value) -> Value {
+        if let (Some(dir), Some(session)) = (&self.turn.journal, input["session_id"].as_str()) {
+            self.ledger.open(dir, session);
+        }
         if let Some(path) = input["transcript_path"].as_str() {
             self.turn.transcript = Some(path.into());
         }
@@ -335,6 +383,11 @@ impl<T: Transport, U: Ui> Client<T, U> {
                     self.turn.nudged = true;
                     return json!({"decision": "deny", "reason": format!(
                         "{EMPTY_REPLY} Answer the user, or call the tool you need next.")});
+                }
+                if input["stop_hook_active"] != true
+                    && let Some(reason) = self.send_back()
+                {
+                    return json!({"decision": "deny", "reason": reason});
                 }
                 self.turn_ends()
             }
@@ -359,6 +412,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
         if self.turn.nudged && prompt.starts_with(EMPTY_REPLY) {
             return json!({});
         }
+        if self.turn.gated && prompt.starts_with(UNVERIFIED) {
+            return json!({});
+        }
         // Our own request for a fix carries on the same turn.
         if self.turn.retried && prompt.starts_with(CHECK_FAILED) {
             return json!({});
@@ -366,6 +422,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
         self.turn.retried = false;
         self.turn.used = false;
         self.turn.nudged = false;
+        self.turn.unverified = false;
+        self.turn.gated = false;
+        self.ledger.asked(prompt);
         self.turn.attempts = 0;
         self.turn.changed = self.turn.any_change;
         self.turn.id += 1;
@@ -377,12 +436,30 @@ impl<T: Transport, U: Ui> Client<T, U> {
             }
             .take_note()
         });
-        let context = match note {
+        let mut context = match note {
             Some(note) => format!("{note}\n{REMINDER}"),
             None => REMINDER.to_string(),
         };
+        if let Some(open) = self.ledger.open_items() {
+            context += &format!("\nYour list (plan tool):\n{open}");
+        }
         json!({"hookSpecificOutput": {
             "hookEventName": "BeforeAgent", "additionalContext": context}})
+    }
+
+    /// What to say to a turn that is about to end with its code never built or
+    /// tested; once. A check of the user's own does that job.
+    pub fn send_back(&mut self) -> Option<String> {
+        if !self.turn.unverified || self.turn.gated || self.turn.verify.is_some() {
+            return None;
+        }
+        self.turn.gated = true;
+        let hint = rules::suggested_check(&self.workspace).map_or(String::new(), |command| {
+            format!(" (for example `{command}`)")
+        });
+        Some(format!(
+            "{UNVERIFIED} Run the build or tests that cover it{hint}, or say why you cannot."
+        ))
     }
 
     fn turn_ends(&mut self) -> Value {
@@ -466,8 +543,28 @@ impl<T: Transport, U: Ui> Client<T, U> {
             &mut watch,
         )
         .map_err(|e| format!("the check could not run: {e}"))?;
+        self.turn.unverified = false;
         let verdict = if check.ok { "passed" } else { "FAILED" };
         Ok(format!("{verdict}\n\n{}", check.output))
+    }
+
+    fn run_review(&mut self, args: &Value) -> Result<String, String> {
+        let delegate = self.delegate.as_ref().ok_or("subagents are turned off")?;
+        let request = review::request(&self.workspace, args["focus"].as_str())
+            .map_err(|e| format!("the change could not be read: {e}"))?;
+        let Some(request) = request else {
+            return Ok("nothing uncommitted to review".into());
+        };
+        self.ui
+            .notice("review: a fresh session looks at the uncommitted changes");
+        let mut report = delegate(&[request.prompt])
+            .pop()
+            .ok_or("the reviewer gave no answer")?
+            .map_err(|e| format!("the review failed: {e}"))?;
+        for note in request.notes {
+            report += &format!("\n\n({note})");
+        }
+        Ok(report)
     }
 
     fn run_delegate(&mut self, args: &Value) -> Result<String, String> {
@@ -498,6 +595,20 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 .notice(&format!("blocked (plan mode): {}", request.title));
             return Err("refused: plan mode is read only".into());
         }
+        // What was never looked at is not to be replaced as a whole.
+        if name == "write"
+            && let Some(diff) = request.diffs.first()
+            && !diff.old.is_empty()
+            && !self.seen.whole(&diff.path, &diff.old)
+            // The policy's reason is the one to give, where it has one.
+            && evaluate(&request, &self.workspace) == Decision::Ask
+        {
+            return Err(
+                "the file has not been read whole, or has changed since; read all of \
+                 it first, or change part of it with edit"
+                    .into(),
+            );
+        }
         let title = match name {
             "run_command" => format!("run: {}", request.title),
             _ => request.title.clone(),
@@ -523,7 +634,22 @@ impl<T: Transport, U: Ui> Client<T, U> {
         }
         let permissions = &self.permissions;
         let hidden = |path: &Path| is_protected(path) || permissions.hides(path);
+        // What an edit changes is only known whole if the file was before.
+        let known = match (name, request.diffs.first()) {
+            ("write", Some(_)) => true,
+            (_, Some(diff)) => self.seen.whole(&diff.path, &diff.old),
+            _ => false,
+        };
         let mut result = match call.job {
+            Job::Read {
+                path,
+                offset,
+                limit,
+            } => {
+                let part = tools::read(&path, offset, limit)?;
+                self.seen.part(&path, &part.content, offset, part.last);
+                part.text
+            }
             Job::Start { command, directory } => {
                 let id = self
                     .background
@@ -556,6 +682,24 @@ impl<T: Transport, U: Ui> Client<T, U> {
             }
             job => tools::run(job, &self.workspace, &hidden, self.interrupts)?,
         };
+        if known && let Some(diff) = request.diffs.first() {
+            self.seen.all(&diff.path, &diff.new);
+        }
+        match name {
+            "edit" | "write" => {
+                self.turn.unverified |= request.paths.iter().any(|path| {
+                    let kind = path.extension().and_then(|e| e.to_str());
+                    !kind.is_some_and(|kind| PROSE.contains(&kind))
+                });
+            }
+            "run_command" => self.turn.unverified &= only_looks(&request.title),
+            _ => {}
+        }
+        if self.instructions && matches!(name, "read" | "list" | "edit" | "write") {
+            for path in &request.paths {
+                result += &self.folder_instructions(path, name == "list");
+            }
+        }
         if request.kind == "edit"
             && let Some(command) = &self.on_edit
         {
@@ -575,6 +719,32 @@ impl<T: Transport, U: Ui> Client<T, U> {
             }
         }
         Ok(result)
+    }
+
+    /// The instructions of the folders on the way to `path` that have not gone
+    /// along yet. The workspace's own are in the system prompt.
+    fn folder_instructions(&mut self, path: &Path, folder: bool) -> String {
+        let mut text = String::new();
+        let (Ok(root), Ok(path)) = (self.workspace.canonicalize(), path.canonicalize()) else {
+            return text;
+        };
+        let start = if folder { Some(&*path) } else { path.parent() };
+        let Some(inside) = start.and_then(|p| p.strip_prefix(&root).ok()) else {
+            return text;
+        };
+        let mut at = root.clone();
+        for part in inside {
+            at.push(part);
+            if self.told.contains(&at) {
+                continue;
+            }
+            if let Some((name, found)) = rules::folder_instructions(&root, &at) {
+                let shown = at.strip_prefix(&root).unwrap_or(&at).display();
+                text += &format!("\n\n# Instructions for {shown}/ ({name})\n\n{found}");
+                self.told.insert(at.clone());
+            }
+        }
+        text
     }
 
     /// Applies the policy, the user's rules and the permission mode, asking the

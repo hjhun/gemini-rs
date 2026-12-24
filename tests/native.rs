@@ -91,6 +91,14 @@ fn starts_the_gemini_screen_with_our_tools_in_place_of_its_own() {
         manifest["mcpServers"]["grs"]["timeout"].as_u64() > Some(30 * 60 * 1000),
         "{manifest}"
     );
+    // /review goes to the model, with what the user typed after it.
+    let command =
+        fs::read_to_string(dir.join("home/.local/share/gemini-rs/extension/commands/review.toml"))
+            .unwrap();
+    assert!(
+        command.contains("mcp_grs_review") && command.contains("{{args}}"),
+        "{command}"
+    );
     // The extension is registered once, not at every start.
     start(&dir, "", &calls);
     let links = fs::read_to_string(dir.join("home/links")).unwrap();

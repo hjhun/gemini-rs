@@ -472,6 +472,17 @@ const NOT_DEFAULTS: [&str; 18] = [
 ];
 
 #[test]
+fn a_prompt_that_left_code_unverified_is_followed_by_one_request_to_check_it() {
+    let ended = |id| json!({"id": id, "result": {"stopReason": "end_turn"}});
+    let mut c = client(vec![ended(1), ended(2)]);
+    c.turn.unverified = true;
+    gemini_rs::verify::prompt_verified(&mut c, "change it", None, 0).unwrap();
+    let sent = serde_json::to_string(&c.transport.sent).unwrap();
+    assert_eq!(sent.matches("session/prompt").count(), 2, "{sent}");
+    assert!(sent.contains("built or tested"), "{sent}");
+}
+
+#[test]
 fn reading_runs_unasked_unless_turned_off() {
     let (ws, rules) = rules_of("defaults", "{}", "{}");
     let rules = rules.unwrap();

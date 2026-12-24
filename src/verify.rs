@@ -186,7 +186,19 @@ pub fn prompt_verified<T: Transport, U: Ui>(
     retries: u32,
 ) -> io::Result<Turn> {
     let before = client.info.changes;
+    client.ledger.asked(text);
     let mut stop = client.prompt(text)?;
+    if check.is_none()
+        && stop == "end_turn"
+        && client.interrupts.load(Ordering::SeqCst) == 0
+        && let Some(reason) = client.send_back()
+    {
+        client
+            .ui
+            .notice("asking it to build or test the change ...");
+        stop = client.prompt(&reason)?;
+    }
+    client.turn.reset_gate();
     let Some(check) = check else {
         return Ok(Turn {
             stop,

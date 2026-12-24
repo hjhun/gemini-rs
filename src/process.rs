@@ -108,7 +108,7 @@ const UNATTENDED: [(&str, &str); 6] = [
 /// session of its own. It so has no terminal, where reading would stop it for
 /// good, and its process group is its pid.
 pub(crate) fn shell(command: &str, directory: &Path) -> Command {
-    let mut shell = Command::new("sh");
+    let mut shell = crate::sandbox::shell(directory);
     shell
         .args(["-c", &format!("exec 2>&1\n{command}")])
         .current_dir(directory)
