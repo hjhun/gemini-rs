@@ -1,6 +1,7 @@
 //! How hard the model thinks. gemini-cli runs gemini-3.8-flash at HIGH and takes
 //! another level only from the user's settings.json, so that is where ours goes.
 //! It is the one setting of gemini-cli's that gemini-rs changes.
+use crate::settings::{self, save, settings_file};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io;
@@ -16,10 +17,6 @@ pub enum Outcome {
     Added,
     /// The file cannot be rewritten; this is what the user may put in it.
     Manual(String),
-}
-
-fn settings_file(home: &Path) -> PathBuf {
-    home.join(".gemini/settings.json")
 }
 
 fn record_file(state: &Path) -> PathBuf {
@@ -39,17 +36,6 @@ fn entry(level: &str) -> Value {
 fn snippet(level: &str) -> String {
     let settings = json!({"modelConfigs": {"customOverrides": [entry(level)]}});
     serde_json::to_string_pretty(&settings).unwrap_or_default()
-}
-
-/// The settings, `{}` without a file. `None` if it is not plain JSON, such as
-/// one with comments: rewriting it would lose them.
-fn settings(home: &Path) -> io::Result<Option<Map<String, Value>>> {
-    match fs::read_to_string(settings_file(home)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Some(Map::new())),
-        Err(e) => Err(e),
-        Ok(text) if text.trim().is_empty() => Ok(Some(Map::new())),
-        Ok(text) => Ok(serde_json::from_str(&text).ok()),
-    }
 }
 
 /// What we added earlier, and whether the first run is behind us.
@@ -79,24 +65,6 @@ fn set_by_user(settings: &Map<String, Value>, ours: &Value) -> bool {
         || ["aliases", "customAliases"]
             .iter()
             .any(|key| thinks(&configs[key][MODEL]))
-}
-
-/// Writes through a neighbour, so that the file is never half written.
-fn save(home: &Path, settings: Map<String, Value>) -> io::Result<()> {
-    let file = settings_file(home);
-    // Renaming over a link would replace the link, not what it points at.
-    let file = file.canonicalize().unwrap_or(file);
-    let mode = fs::metadata(&file).map(|m| m.permissions()).ok();
-    if mode.is_some() {
-        fs::copy(&file, file.with_extension("json.gemini-rs.bak"))?;
-    }
-    let text = serde_json::to_string_pretty(&Value::Object(settings))?;
-    let temporary = file.with_extension(format!("json.{}", std::process::id()));
-    fs::write(&temporary, text + "\n")?;
-    if let Some(mode) = mode {
-        fs::set_permissions(&temporary, mode)?;
-    }
-    fs::rename(temporary, file)
 }
 
 /// Takes `ours` out, with whatever is left empty by that.
@@ -144,7 +112,7 @@ pub fn first_run(home: &Path, state: &Path) -> io::Result<Outcome> {
     if record(state).is_some() || !home.join(".gemini").is_dir() {
         return Ok(Outcome::Nothing);
     }
-    let Some(mut settings) = settings(home)? else {
+    let Some(mut settings) = settings::read(home)? else {
         remember(state, &Value::Null)?;
         return Ok(Outcome::Manual(snippet("medium")));
     };
@@ -169,7 +137,7 @@ pub fn set(home: &Path, state: &Path, level: Option<&str>) -> io::Result<()> {
         ));
     }
     let ours = record(state).map_or(Value::Null, |r| r["added"].clone());
-    let Some(mut settings) = settings(home)? else {
+    let Some(mut settings) = settings::read(home)? else {
         return Err(io::Error::other(format!(
             "{} cannot be rewritten without losing its comments; edit it:\n{}",
             settings_file(home).display(),

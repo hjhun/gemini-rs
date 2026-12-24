@@ -8,6 +8,7 @@ use gemini_rs::review;
 use gemini_rs::rules;
 use gemini_rs::sandbox;
 use gemini_rs::session::{self, Setup};
+use gemini_rs::statusline;
 use gemini_rs::thinking::{self, Outcome};
 use gemini_rs::turns::Journal;
 use gemini_rs::ui::{TerminalUi, sanitize};
@@ -37,8 +38,11 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
                          --model, --agent-path, --keep, --no-rules, ...)
   diff, undo             show or revert what the last turn on the screen changed
                          (in gemini, type !gemini-rs undo; takes --cwd)
-      --no-relay         let gemini read the terminal itself; the relay holds an
-                         Enter that follows Korean text until gemini has it
+      --no-relay         let gemini read and write the terminal itself; the relay
+                         holds an Enter that follows Korean text until gemini
+                         has it, and draws the status line
+      --no-statusline    keep gemini's footer as it is, without the bars for
+                         context and quota
       --classic          gemini-rs's own line interface, with its / commands
       --remove-extension unregister the gemini extension gemini-rs added
   -p, --prompt <text>    run one turn and exit
@@ -110,6 +114,8 @@ struct Options {
     sandbox: bool,
     /// Pass typing on to gemini's screen ourselves.
     relay: bool,
+    /// Paint gemini's footer over with bars.
+    statusline: bool,
     remove_extension: bool,
     /// For `doctor`: the screen without a terminal, asking one thing.
     headless_screen: Option<String>,
@@ -142,6 +148,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         classic: false,
         sandbox: false,
         relay: true,
+        statusline: true,
         remove_extension: false,
         headless_screen: None,
         headless_ask: None,
@@ -181,6 +188,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "--classic" => options.classic = true,
             "--sandbox" => options.sandbox = true,
             "--no-relay" => options.relay = false,
+            "--no-statusline" => options.statusline = false,
             "--remove-extension" => options.remove_extension = true,
             "--headless-screen" => options.headless_screen = Some(value()?),
             "--headless-ask" => options.headless_ask = Some(value()?),
@@ -723,13 +731,44 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
     }
     let permissions = permissions(workspace)?;
     let setup = setup(options, options.model.clone());
-    native::run(&setup, workspace, &args, options.relay, |host| {
-        host.set_check(options.verify.clone());
-        host.set_on_edit(options.on_edit.clone());
-        host.set_verify(options.verify.clone(), options.retries);
-        host.set_yolo(options.yolo);
-        host.set_permissions(permissions);
-    })
+    let statusline = options.statusline && options.relay;
+    if statusline && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        footer();
+    }
+    native::run(
+        &setup,
+        workspace,
+        &args,
+        options.relay,
+        statusline,
+        |host| {
+            host.set_check(options.verify.clone());
+            host.set_on_edit(options.on_edit.clone());
+            host.set_verify(options.verify.clone(), options.retries);
+            host.set_yolo(options.yolo);
+            host.set_permissions(permissions);
+        },
+    )
+}
+
+/// Has gemini's footer show what the bars are drawn from, the first time.
+fn footer() {
+    match statusline::first_run(&rules::home(), &state::dir()) {
+        Ok(Outcome::Nothing) => {}
+        Ok(Outcome::Added) => eprintln!(
+            "gemini-rs: gemini's footer now shows the context and the quota (ui.footer in \
+             ~/.gemini/settings.json, so in plain gemini too)"
+        ),
+        Ok(Outcome::Manual(snippet)) => eprintln!(
+            "gemini-rs: ~/.gemini/settings.json cannot be rewritten without losing its \
+             comments. For the context and quota bars, merge this into it:\n{snippet}"
+        ),
+        // Not worth keeping the user from working.
+        Err(e) => eprintln!(
+            "gemini-rs: the footer was not set up: {}",
+            sanitize(&e.to_string())
+        ),
+    }
 }
 
 /// Turns the sandbox on, if the command line or the user's file asks for it.

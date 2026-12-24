@@ -308,6 +308,7 @@ pub fn run(
     workspace: &Path,
     args: &[String],
     relay: bool,
+    statusline: bool,
     configure: impl FnOnce(&mut Host),
 ) -> io::Result<bool> {
     let home = rules::home();
@@ -389,9 +390,14 @@ pub fn run(
     }
     let mut typing = None;
     if relay && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        match Relay::start() {
-            Ok((input, relay)) => {
-                command.stdin(input);
+        let colour =
+            statusline.then(|| std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()));
+        match Relay::start(colour) {
+            Ok((ends, relay)) => {
+                command.stdin(ends.input);
+                if let Some((output, errors)) = ends.output {
+                    command.stdout(output).stderr(errors);
+                }
                 typing = Some(relay);
             }
             Err(error) => eprintln!("gemini-rs: typing goes to gemini as it is: {error}"),

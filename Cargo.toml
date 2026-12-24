@@ -12,3 +12,5 @@ regex = "1.13.2"
 rustyline = "17"
 serde_json = { version = "1", features = ["preserve_order"] }
 similar = "2"
+unicode-width = "0.2"
+vt100 = "0.18"

@@ -580,6 +580,12 @@ fn check_terminal(agent: &Path) -> io::Result<Vec<Finding>> {
         && within(Duration::from_secs(10), || {
             text().contains("gemini-rs-shown")
         });
+    // The footer painted over: without quota here, its bar is empty or low.
+    let painted = started
+        && within(Duration::from_secs(10), || {
+            let text = text();
+            text.contains("ctx ") && text.contains('░')
+        });
     let running = number().map(|pid| PathBuf::from(format!("/proc/{pid}")));
     let stopped = match &running {
         Some(process) => {
@@ -608,6 +614,11 @@ fn check_terminal(agent: &Path) -> io::Result<Vec<Finding>> {
         }]);
     }
     Ok(vec![
+        finding(
+            painted,
+            "the status line shows a bar for the context",
+            "gemini-cli's footer was not recognised, so no bars are drawn".into(),
+        ),
         finding(
             displayed,
             "the output of a running command is shown",

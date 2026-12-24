@@ -7,13 +7,14 @@
 모델의 **파일 읽기·검색·수정과 명령 실행은 gemini-rs가 직접 만든 Rust 도구**로
 처리합니다. gemini-cli의 내장 파일·명령 도구와 시스템 프롬프트는 세션마다 끄고
 바꿔 끼웁니다. 사용자의 gemini 설정 파일에 넣는 것은
-[추론 강도](#추론-강도) 한 항목뿐입니다.
+[추론 강도](#추론-강도)와 [상태줄](#상태줄) 두 항목뿐입니다.
 
 ## 화면
 
 터미널에서 `gemini-rs`를 실행하면 **gemini-cli의 화면이 그대로** 뜨고, 파일과 명령
-작업만 gemini-rs의 도구가 처리합니다. 입력창, 상태줄, `/` 명령, `@파일`, Shift+Tab
-승인 모드는 모두 gemini-cli의 것입니다.
+작업만 gemini-rs의 도구가 처리합니다. 입력창, `/` 명령, `@파일`, Shift+Tab 승인
+모드는 모두 gemini-cli의 것이고, 맨 아래 [상태줄](#상태줄)만 gemini-rs가 막대로
+바꿔 그립니다.
 
 - 처음 한 번 `gemini extensions link`로 gemini-rs를 extension으로 등록합니다
   (`~/.gemini/extensions/gemini-rs`). 일반 `gemini`에서는 도구를 내놓지 않습니다.
@@ -58,6 +59,32 @@
 
 `--classic`은 gemini-rs 자체의 줄 단위 화면입니다. `-p`와 `--parallel`도 이 방식으로
 동작합니다. 아래의 "승인 정책"부터 "검증"까지는 이 방식의 설명입니다.
+
+## 상태줄
+
+gemini-cli의 상태줄(footer)을 아래 두 줄로 바꿔 그립니다.
+
+```
+ ~/work/app (main) │ gemini-3.8-flash
+ ctx ███░░░░░░░ 34% │ day █░░░░░░░░░ 12%
+```
+
+- `ctx`는 컨텍스트 사용률, `day`는 **현재 모델의 일일 사용률**입니다. 70% 이상은 주황,
+  90% 이상은 빨강입니다. 모델을 바꾸면 그 모델의 값이 됩니다. Auto 모델은 pro와
+  flash를 합친 값입니다. 모델별 사용량과 초기화 시각은 `/stats`에서 보십시오.
+- gemini-cli가 quota를 알려 주지 않는 로그인 방식(API 키 등)에서는 `day -`로
+  표시합니다.
+- gemini-cli의 footer에 보이는 값을 읽어 그리므로, 처음 한 번
+  `~/.gemini/settings.json`의 `ui.footer.items`에
+  `model-name, context-used, quota, workspace, git-branch, sandbox`를 넣습니다.
+  **일반 `gemini`의 상태줄에도 적용됩니다.** `ui.footer`를 이미 설정했으면 바꾸지
+  않으며, 그때는 `context-used`나 `quota`를 직접 넣어야 값이 나옵니다. 주석이 있는
+  파일은 고치지 않고 넣을 내용을 보여 줍니다. 고치기 전의 파일은
+  `settings.json.gemini-rs.bak`에 남습니다.
+- 대화상자가 떠 있거나 상태줄을 알아보지 못하면 gemini-cli의 화면을 그대로 둡니다.
+  gemini-cli를 업데이트한 뒤에는 `gemini-rs doctor`로 확인하십시오.
+- 끄려면 `--no-statusline`을 씁니다. `--no-relay`도 상태줄을 끕니다. `NO_COLOR`가
+  있으면 색 없이 그립니다. `--classic`과 `-p`에는 해당하지 않습니다.
 
 ## 시스템 프롬프트
 
@@ -113,7 +140,8 @@ gemini-rs --thinking default   # gemini-rs가 넣은 항목만 지움
 터미널과 gemini 사이에서 비ASCII 글자 바로 뒤의 Enter만 80ms 늦춰 이를 막습니다.
 붙여넣은 내용은 늦추지 않습니다.
 
-- 끄려면 `--no-relay`를 씁니다. `--classic`과 `-p`에는 해당하지 않습니다.
+- 끄려면 `--no-relay`를 씁니다([상태줄](#상태줄)도 함께 꺼집니다). `--classic`과
+  `-p`에는 해당하지 않습니다.
 - 한글이 `_`로 보이면 tmux에 접속한 터미널의 로캘이 UTF-8이 아닙니다.
   `LANG`을 `C.UTF-8` 등으로 두거나 `tmux -u`로 접속하십시오.
 
@@ -128,7 +156,7 @@ gemini-rs doctor          # --agent-path <gemini> 로 대상 지정 가능
 
 설치된 gemini-cli를 임시 홈에서 가짜 모델 서버에 연결해, 모델에게 전달되는 도구와
 프롬프트, skill 목록, 도구 호출 한 번, 턴 hook, `allow` 규칙을 검사합니다. `--sandbox`를 쓸 수 있으면 격리도 확인합니다. 가상
-터미널에서 실제 화면을 띄워 실행 중인 출력의 표시와 Esc 중단도 확인합니다. 로그인과 네트워크가 필요 없고
+터미널에서 실제 화면을 띄워 상태줄의 막대, 실행 중인 출력의 표시, Esc 중단도 확인합니다. 로그인과 네트워크가 필요 없고
 사용자의 설정은 건드리지 않습니다. `FAIL`이 있으면 종료 코드가 1이며, 고쳐질 때까지
 `gemini-rs --gemini-tools`를 쓰십시오.
 
@@ -237,7 +265,8 @@ cargo install --path . --locked
 | `--thinking <level>` | [추론 강도](#추론-강도): `low`, `medium`, `high`, `default` |
 | `--sandbox` | 명령을 [격리](#격리-실행)해 실행 |
 | `eval` | [효과 측정](#효과-측정) |
-| `--no-relay` | 입력을 gemini가 터미널에서 직접 읽음 |
+| `--no-relay` | gemini가 터미널을 직접 읽고 씀(한글 Enter 보정과 상태줄 없음) |
+| `--no-statusline` | gemini-cli의 상태줄을 그대로 둠 |
 | `prompt [--default]` | [시스템 프롬프트](#시스템-프롬프트) 출력 |
 | `-y`, `--yolo` | 묻지 않고 실행. 차단 규칙은 계속 적용 |
 | `--verify <cmd>`, `--retries <n>` | 변경 후 통과해야 하는 명령과 수정 요청 횟수 |
