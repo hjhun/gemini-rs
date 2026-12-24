@@ -391,6 +391,37 @@ fn render(footer: &Footer, limit: usize, colour: bool) -> [String; 2] {
     ]
 }
 
+/// gemini-cli's sign that its system prompt was replaced, which ours does.
+const FACE: &str = "|\u{2310}\u{25a0}_\u{25a0}|";
+const STAR: &str = "✦ ";
+const NAME: &str = "gemini-rs";
+
+/// The row of the sign closest above `below`, standing by itself, and the column
+/// our name goes to in its place: ending where it did, or else beginning there.
+fn face(screen: &vt100::Screen, below: u16) -> Option<(u16, u16, u16)> {
+    let (row, start, end) = (0..below).rev().find_map(|row| {
+        let found = segments(screen, row)
+            .into_iter()
+            .find(|(_, _, text)| text == FACE)?;
+        Some((row, found.0, found.1))
+    })?;
+    let ours = (width(STAR) + width(NAME)) as u16;
+    let free = |from: u16| {
+        (from..from + ours).all(|column| {
+            (start..=end).contains(&column)
+                || screen
+                    .cell(row, column)
+                    .is_some_and(|cell| cell.contents().trim().is_empty())
+        })
+    };
+    let at = (end + 1)
+        .checked_sub(ours)
+        .into_iter()
+        .chain([start])
+        .find(|at| free(*at))?;
+    Some((row, start.min(at), at))
+}
+
 /// What draws over the footer on `screen` and leaves the cursor as it was.
 fn paint(screen: &vt100::Screen, look: &Look, resets: &BTreeMap<String, Reset>) -> Option<Vec<u8>> {
     let (row, mut footer) = find(screen)?;
@@ -412,12 +443,31 @@ fn paint(screen: &vt100::Screen, look: &Look, resets: &BTreeMap<String, Reset>) 
     };
     debug_assert!(row + 1 < rows);
     let mut out = format!(
-        "\x1b[0m{}\r\x1b[2K{first}\x1b[1B\r\x1b[2K{second}{}\x1b[{}G",
+        "\x1b[0m{}\r\x1b[2K{first}\x1b[1B\r\x1b[2K{second}",
         step(cursor_row, row),
-        step(row + 1, cursor_row),
+    );
+    let mut at_row = row + 1;
+    if let Some((row, from, at)) = face(screen, row) {
+        let name = line(
+            &[(MODEL, STAR.to_string()), (MUTED, NAME.to_string())],
+            usize::from(columns),
+            look.colour,
+        );
+        // Blanks over what of the sign our name does not cover.
+        out += &format!(
+            "{}\x1b[{}G{}{name}",
+            step(at_row, row),
+            from + 1,
+            " ".repeat(usize::from(at - from)),
+        );
+        at_row = row;
+    }
+    out += &format!(
+        "{}\x1b[{}G",
+        step(at_row, cursor_row),
         cursor_column.min(columns.saturating_sub(1)) + 1,
-    )
-    .into_bytes();
+    );
+    let mut out = out.into_bytes();
     out.extend(screen.attributes_formatted().into_bytes());
     Some(out)
 }

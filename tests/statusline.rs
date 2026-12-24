@@ -229,3 +229,29 @@ fn an_old_line_still_on_the_screen_does_not_move_the_reset() {
     let [_, meters] = after(&mut Overlay::new(20, 110, look), &dialog(&[row]));
     assert!(meters.ends_with("12% (4h 30m)"), "{meters}");
 }
+
+#[test]
+fn the_sign_of_a_replaced_prompt_becomes_our_name() {
+    let face = "|\u{2310}\u{25a0}_\u{25a0}|";
+    // At the right of the line above the input, as gemini-cli draws it.
+    let row = format!(" Shift+Tab to accept edits{}{face}", " ".repeat(60));
+    let typed = format!("> {face}");
+    let footer = usual("34% used", None).replace("> prompt", &format!("{row}\r\n{typed}"));
+    let (lines, cursor) = shown(&footer, 10, 110);
+    assert!(lines[0].ends_with(" ✦ gemini-rs"), "{lines:?}");
+    assert!(
+        lines[0].starts_with(" Shift+Tab to accept edits"),
+        "{lines:?}"
+    );
+    assert_eq!(
+        lines[0].chars().count(),
+        row.chars().count(),
+        "it ends where the face did"
+    );
+    assert_eq!(lines[1], typed, "what is typed is the user's");
+    assert_eq!(cursor.1, 3);
+    // On a narrow terminal it is at the left.
+    let footer = usual("34% used", None).replace("> prompt", &format!(" {face}"));
+    let (lines, _) = shown(&footer, 10, 110);
+    assert_eq!(lines[0], " ✦ gemini-rs");
+}
