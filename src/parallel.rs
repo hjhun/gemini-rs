@@ -22,6 +22,7 @@ pub struct Parallel {
     /// Whether to add gemini-rs's working rules.
     pub rules: bool,
     pub model: Option<String>,
+    pub default_model: Option<String>,
     /// Read-only planning, as chosen for the main session.
     pub plan: bool,
     /// Whether the model uses gemini-rs's tools.
@@ -77,6 +78,7 @@ fn work(options: &Parallel, label: &str, tree: &Path, report: &mut Report) -> io
         rules: options.rules,
         delegate: false,
         model: None,
+        default_model: options.default_model.clone(),
     };
     let ui = || TerminalUi::new(Some(label.to_string()));
     let mut client = session::open(&setup, tree, ui, &INTERRUPTS)?;

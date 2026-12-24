@@ -30,6 +30,8 @@ pub struct Setup {
     pub rules: bool,
     pub delegate: bool,
     pub model: Option<String>,
+    /// What gemini-cli is started with when no model was asked for.
+    pub default_model: Option<String>,
 }
 
 pub type Session<U> = Client<AgentProcess, U>;
@@ -83,6 +85,9 @@ fn spawn<U: Ui>(
         if own.is_dir() {
             args.extend(["--policy".to_string(), own.display().to_string()]);
         }
+    }
+    if let Some(model) = &setup.default_model {
+        args.extend(["--model".to_string(), model.clone()]);
     }
     let agent = AgentProcess::spawn_with(&setup.agent, workspace, setup.verbose, &args, &env)?;
     let mut client = Client::new(agent, ui, workspace.to_path_buf());

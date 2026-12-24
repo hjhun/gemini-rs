@@ -5,9 +5,11 @@
 use crate::settings::{self, save};
 use crate::thinking::Outcome;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroU16;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthChar;
 
 /// What ends a frame: synchronized output, as tmux takes it too.
@@ -35,6 +37,148 @@ struct Footer {
     sandbox: String,
     /// Whatever else the user has asked gemini-cli to show.
     others: Vec<String>,
+    /// Not in gemini-cli's footer: how hard the model thinks, and the time to
+    /// the quota's reset.
+    effort: Option<String>,
+    reset: Option<String>,
+}
+
+/// How the lines look and what they say beyond gemini-cli's footer.
+#[derive(Debug, Default, Clone)]
+pub struct Look {
+    pub colour: bool,
+    /// A model and how hard it thinks.
+    pub effort: Option<(String, String)>,
+    /// Where the reset times seen on the screen are kept.
+    pub resets: Option<PathBuf>,
+}
+
+/// When a quota resets, as learned from a line of gemini-cli's screen.
+struct Reset {
+    at: u64,
+    /// The line, so that one that stays on the screen is read once.
+    text: String,
+}
+
+const DAY: u64 = 24 * 60 * 60;
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `5h 30m`, up to where something else follows.
+fn duration(text: &str) -> Option<u64> {
+    let mut seconds = 0;
+    let text = text.split([')', '│']).next().unwrap_or_default();
+    for word in text.split_whitespace() {
+        let word = word.trim_end_matches(['.', ',']);
+        let (digits, unit) = word.split_at(word.len().saturating_sub(1));
+        let unit = match unit {
+            "h" => 3600,
+            "m" => 60,
+            _ => break,
+        };
+        let Ok(n) = digits.parse::<u64>() else {
+            break;
+        };
+        seconds += n.min(DAY) * unit;
+    }
+    (seconds > 0).then_some(seconds)
+}
+
+/// `9h 5m`, a started minute counting as one.
+fn spelled(seconds: u64) -> String {
+    let minutes = seconds.div_ceil(60);
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// The names gemini-cli's quota table has for `model`.
+fn tier(model: &str) -> String {
+    let model = model.to_ascii_lowercase();
+    ["flash-lite", "flash", "pro"]
+        .iter()
+        .find(|tier| model.contains(*tier))
+        .map_or(model.clone(), |tier| tier.replace('-', " "))
+}
+
+/// The time to the reset of `model`'s quota. Past the time seen, it has come
+/// around daily since.
+fn until(resets: &BTreeMap<String, Reset>, model: &str) -> Option<String> {
+    let now = now();
+    let left = |reset: &Reset| {
+        if reset.at > now {
+            reset.at - now
+        } else {
+            DAY - (now - reset.at) % DAY
+        }
+    };
+    let found = if model.to_ascii_lowercase().starts_with("auto") {
+        // gemini-cli pools pro and flash, and takes the later of their resets.
+        resets.values().map(left).max()
+    } else {
+        resets.get(&tier(model)).map(left)
+    };
+    found.map(spelled)
+}
+
+/// What the screen says about resets: rows of the quota table in `/model`, and
+/// the line `/stats model` has for the model in use.
+fn sightings(screen: &vt100::Screen) -> Vec<(String, u64, String)> {
+    let columns = screen.size().1.get();
+    let mut found = Vec::new();
+    let mut current = None;
+    for line in screen.rows(0, columns) {
+        let line = line.trim_matches(|c: char| c.is_whitespace() || c == '│');
+        if let Some((before, after)) = line.split_once("Resets:")
+            && let Some((name, _)) = before.split_once('▬')
+            && let Some(left) = after.split_once('(').and_then(|(_, d)| duration(d))
+        {
+            found.push((tier(name.trim()), left, line.to_string()));
+        }
+        let pooled = ["% used (Limit resets in ", "Limit reached, resets in "]
+            .iter()
+            .find_map(|mark| line.split_once(mark));
+        if let Some(left) = pooled.and_then(|(_, d)| duration(d)) {
+            current.get_or_insert((left, line.to_string()));
+        }
+    }
+    if let Some((left, text)) = current
+        && let Some((_, footer)) = find(screen)
+    {
+        found.push((tier(&footer.model), left, text));
+    }
+    found
+}
+
+fn load(file: &Path) -> BTreeMap<String, Reset> {
+    let kept: Option<Map<String, Value>> = std::fs::read(file)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    kept.into_iter()
+        .flatten()
+        .filter_map(|(name, value)| {
+            let at = value["at"].as_u64()?;
+            let text = value["text"].as_str()?.to_string();
+            Some((name, Reset { at, text }))
+        })
+        .collect()
+}
+
+fn keep(file: &Path, resets: &BTreeMap<String, Reset>) -> io::Result<()> {
+    let kept: Map<String, Value> = resets
+        .iter()
+        .map(|(name, r)| (name.clone(), json!({"at": r.at, "text": r.text})))
+        .collect();
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(file, Value::Object(kept).to_string())
 }
 
 /// Runs of text on one row, with the columns they begin and end at. A single
@@ -170,6 +314,9 @@ fn shortened(path: &str, limit: usize) -> String {
 fn place(footer: &Footer, limit: usize) -> Vec<Piece> {
     let bar = (MUTED, " │ ".to_string());
     let mut rest = vec![(MODEL, footer.model.clone())];
+    if let Some(effort) = &footer.effort {
+        rest.push((MUTED, format!(" ({effort})")));
+    }
     let kept = footer.others.iter().map(|text| (MUTED, text));
     let sandbox = Some(&footer.sandbox).filter(|s| !s.is_empty());
     for (style, text) in sandbox.map(|s| (HIGH, s)).into_iter().chain(kept) {
@@ -231,6 +378,9 @@ fn render(footer: &Footer, limit: usize, colour: bool) -> [String; 2] {
         meters.extend(gauge("ctx", footer.context, cells));
         meters.push((MUTED, " │ ".to_string()));
         meters.extend(gauge("day", footer.quota, cells));
+        if let Some(reset) = &footer.reset {
+            meters.push((MUTED, format!(" ({reset})")));
+        }
         if length(&meters) <= limit {
             break;
         }
@@ -242,10 +392,16 @@ fn render(footer: &Footer, limit: usize, colour: bool) -> [String; 2] {
 }
 
 /// What draws over the footer on `screen` and leaves the cursor as it was.
-fn paint(screen: &vt100::Screen, colour: bool) -> Option<Vec<u8>> {
-    let (row, footer) = find(screen)?;
+fn paint(screen: &vt100::Screen, look: &Look, resets: &BTreeMap<String, Reset>) -> Option<Vec<u8>> {
+    let (row, mut footer) = find(screen)?;
+    footer.effort = look
+        .effort
+        .as_ref()
+        .filter(|(model, _)| *model == footer.model)
+        .map(|(_, effort)| effort.clone());
+    footer.reset = until(resets, &footer.model);
     let (rows, columns) = (screen.size().0.get(), screen.size().1.get());
-    let [first, second] = render(&footer, usize::from(columns).saturating_sub(1), colour);
+    let [first, second] = render(&footer, usize::from(columns).saturating_sub(1), look.colour);
     let (cursor_row, cursor_column) = screen.cursor_position();
     // Moves relative to the cursor: the terminal may have scrolled further than
     // our screen has. A move of 0 rows would move one.
@@ -289,18 +445,20 @@ fn size(rows: u16, columns: u16) -> (NonZeroU16, NonZeroU16) {
 pub struct Overlay {
     screen: vt100::Parser,
     held: Vec<u8>,
-    colour: bool,
+    look: Look,
+    resets: BTreeMap<String, Reset>,
 }
 
 impl Overlay {
-    pub fn new(rows: u16, columns: u16, colour: bool) -> Self {
+    pub fn new(rows: u16, columns: u16, look: Look) -> Self {
         Self {
             screen: {
                 let (rows, columns) = size(rows, columns);
                 vt100::Parser::new(rows, columns, 0)
             },
             held: Vec::new(),
-            colour,
+            resets: look.resets.as_deref().map(load).unwrap_or_default(),
+            look,
         }
     }
 
@@ -326,7 +484,8 @@ impl Overlay {
         {
             self.screen.process(&rest[..at]);
             out.extend_from_slice(&rest[..at]);
-            out.extend(paint(self.screen.screen(), self.colour).unwrap_or_default());
+            self.learn();
+            out.extend(paint(self.screen.screen(), &self.look, &self.resets).unwrap_or_default());
             self.screen.process(&rest[at..at + end]);
             out.extend_from_slice(&rest[at..at + end]);
             rest = &rest[at + end..];
@@ -336,6 +495,22 @@ impl Overlay {
         out.extend_from_slice(now);
         self.held = later.to_vec();
         out
+    }
+
+    fn learn(&mut self) {
+        let mut changed = false;
+        for (name, left, text) in sightings(self.screen.screen()) {
+            if self.resets.get(&name).is_some_and(|r| r.text == text) {
+                continue;
+            }
+            let at = now() + left;
+            self.resets.insert(name, Reset { at, text });
+            changed = true;
+        }
+        if let Some(file) = self.look.resets.as_deref().filter(|_| changed) {
+            // Without it the time is only forgotten with the session.
+            let _ = keep(file, &self.resets);
+        }
     }
 
     /// What was held back, once nothing more comes.

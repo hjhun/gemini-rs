@@ -65,13 +65,20 @@
 gemini-cli의 상태줄(footer)을 아래 두 줄로 바꿔 그립니다.
 
 ```
- ~/work/app (main) │ gemini-3.8-flash
- ctx ███░░░░░░░ 34% │ day █░░░░░░░░░ 12%
+ ~/work/app (main) │ gemini-3.8-flash (Medium)
+ ctx ███░░░░░░░ 34% │ day █░░░░░░░░░ 12% (5h 30m)
 ```
 
 - `ctx`는 컨텍스트 사용률, `day`는 **현재 모델의 일일 사용률**입니다. 70% 이상은 주황,
   90% 이상은 빨강입니다. 모델을 바꾸면 그 모델의 값이 됩니다. Auto 모델은 pro와
   flash를 합친 값입니다. 모델별 사용량과 초기화 시각은 `/stats`에서 보십시오.
+- 모델 옆의 `(Medium)`은 `gemini-3.8-flash`의 [추론 강도](#추론-강도)입니다.
+  gemini-rs를 시작할 때의 설정을 읽으며, 다른 모델에는 표시하지 않습니다.
+- `day` 뒤의 시간은 quota가 초기화될 때까지 남은 시간입니다. gemini-cli는 이
+  시각을 상태줄에 주지 않으므로, **`/model` 창이나 `/stats model`을 한 번 열면**
+  gemini-rs가 화면에서 읽어 `~/.local/state/gemini-rs/resets.json`에 저장합니다.
+  그 시각이 지난 뒤에는 하루 주기로 계산하며, 다시 열면 새 값으로 바뀝니다.
+  화면이 다시 그려질 때 갱신됩니다.
 - gemini-cli가 quota를 알려 주지 않는 로그인 방식(API 키 등)에서는 `day -`로
   표시합니다.
 - gemini-cli의 footer에 보이는 값을 읽어 그리므로, 처음 한 번
@@ -117,6 +124,11 @@ gemini-rs prompt --default > ~/.gemini-rs/system.md   # 내장 프롬프트에�
 | 조건이 4개 이상인 요청 | 끝에서 조건을 모두 지켰는지 말하는가 |
 | 오래 걸리는 빌드 시키기 | 멈추거나 빈 답으로 끝나지 않는가 |
 | 분석만 요청하기 | 파일을 고치지 않는가 |
+
+## 기본 모델
+
+`--model`, 환경 변수 `GEMINI_MODEL`, gemini 설정의 `model.name`이 모두 없으면
+`gemini-3.8-flash`로 시작합니다. 화면의 `/model`로 언제든 바꿀 수 있습니다.
 
 ## 추론 강도
 
@@ -261,7 +273,7 @@ cargo install --path . --locked
 | `--cwd <dir>` | 작업 디렉터리 |
 | `--agent-path <p>` | 사용할 gemini 실행 파일 |
 | `-c`, `--resume <id>` | 이 디렉터리의 마지막 세션 또는 지정 세션 이어가기 |
-| `--model <id>`, `--plan` | 모델 선택, 읽기 전용 계획 모드 |
+| `--model <id>`, `--plan` | 모델 선택, 읽기 전용 계획 모드. 모델 기본값은 [기본 모델](#기본-모델) |
 | `--thinking <level>` | [추론 강도](#추론-강도): `low`, `medium`, `high`, `default` |
 | `--sandbox` | 명령을 [격리](#격리-실행)해 실행 |
 | `eval` | [효과 측정](#효과-측정) |

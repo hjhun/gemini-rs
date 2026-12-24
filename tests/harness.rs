@@ -114,6 +114,7 @@ fn a_subagent_only_reads_and_returns_its_answer() {
         rules: true,
         delegate: false,
         model: None,
+        default_model: None,
     };
     // The script never loads our tools, so this also covers the fallback.
     let answer = subagent::ask(&setup, &workspace, "look", &INTERRUPTS).unwrap();

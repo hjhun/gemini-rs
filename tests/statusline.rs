@@ -1,5 +1,6 @@
 //! gemini-cli's footer painted over with bars.
-use gemini_rs::statusline::Overlay;
+use gemini_rs::statusline::{Look, Overlay};
+use std::path::Path;
 
 const END: &str = "\x1b[?2026l";
 
@@ -39,7 +40,7 @@ fn usual(context: &str, quota: Option<&str>) -> String {
 
 /// What the terminal shows after the frame went through.
 fn shown(frame: &str, rows: u16, cols: u16) -> (Vec<String>, (u16, u16)) {
-    let mut overlay = Overlay::new(rows, cols, false);
+    let mut overlay = Overlay::new(rows, cols, Look::default());
     let out = overlay.pass(frame.as_bytes());
     let mut terminal = vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0);
     terminal.process(&out);
@@ -118,12 +119,12 @@ fn a_narrow_terminal_gets_shorter_bars_and_no_wrapping() {
 fn an_end_of_frame_cut_in_two_is_still_seen() {
     let whole = usual("34% used", None);
     for cut in whole.len() - END.len()..whole.len() {
-        let mut overlay = Overlay::new(10, 110, false);
+        let mut overlay = Overlay::new(10, 110, Look::default());
         let mut out = overlay.pass(&whole.as_bytes()[..cut]);
         out.extend(overlay.pass(&whole.as_bytes()[cut..]));
         assert_eq!(
             out,
-            Overlay::new(10, 110, false).pass(whole.as_bytes()),
+            Overlay::new(10, 110, Look::default()).pass(whole.as_bytes()),
             "{cut}"
         );
     }
@@ -140,9 +141,91 @@ fn tmux_marks_the_end_of_a_frame_its_own_way() {
 fn without_a_footer_nothing_is_touched() {
     let dialog =
         format!("\x1b[?2026hAllow this?\r\n  /model   context\r\n  1. Yes\r\n  2. No{END}");
-    let mut overlay = Overlay::new(10, 80, true);
+    let mut overlay = Overlay::new(10, 80, Look::default());
     assert_eq!(overlay.pass(dialog.as_bytes()), dialog.as_bytes());
     // Bytes that could begin an end of frame are only held until more is known.
     assert_eq!(overlay.pass(b"text\x1b[?20"), b"text");
     assert_eq!(overlay.flush(), b"\x1b[?20");
+}
+
+/// The lines under the prompt once `overlay` has seen `before` and then the
+/// usual footer.
+fn after(overlay: &mut Overlay, before: &str) -> [String; 2] {
+    let mut terminal = vt100::Parser::new(20.try_into().unwrap(), 110.try_into().unwrap(), 0);
+    terminal.process(&overlay.pass(before.as_bytes()));
+    let footer = format!("\x1b[2J\x1b[H{}", usual("34% used", Some("12% used")));
+    terminal.process(&overlay.pass(footer.as_bytes()));
+    let lines: Vec<String> = terminal.screen().rows(0, 110).collect();
+    [
+        lines[2].trim_end().to_string(),
+        lines[3].trim_end().to_string(),
+    ]
+}
+
+fn dialog(rows: &[&str]) -> String {
+    format!("\x1b[2J\x1b[H {}{END}", rows.join("\r\n "))
+}
+
+#[test]
+fn the_effort_is_shown_for_the_model_it_is_set_for() {
+    let look = |model: &str| Look {
+        effort: Some((model.to_string(), "Medium".to_string())),
+        ..Look::default()
+    };
+    let mut overlay = Overlay::new(20, 110, look("gemini-3.8-flash"));
+    let [place, _] = after(&mut overlay, "");
+    assert_eq!(place, " ~/work/app │ gemini-3.8-flash (Medium)");
+    let mut overlay = Overlay::new(20, 110, look("gemini-2.5-pro"));
+    let [place, _] = after(&mut overlay, "");
+    assert_eq!(place, " ~/work/app │ gemini-3.8-flash");
+}
+
+#[test]
+fn the_time_to_the_reset_is_learned_from_the_model_dialog_and_kept() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("resets-dialog.json");
+    let _ = std::fs::remove_file(&file);
+    let look = || Look {
+        resets: Some(file.clone()),
+        ..Look::default()
+    };
+    let rows = [
+        "│ Pro        ▬▬▬▬▬▬▬▬  40% Resets: 9:00 AM (1h 5m)   │",
+        "│ Flash      ▬▬▬▬▬▬▬▬  12% Resets: 3:00 PM (5h 30m)  │",
+    ];
+    let mut overlay = Overlay::new(20, 110, look());
+    let [_, meters] = after(&mut overlay, &dialog(&rows));
+    assert!(meters.ends_with("12% (5h 30m)"), "{meters}");
+    // The next session knows it without the dialog.
+    let [_, meters] = after(&mut Overlay::new(20, 110, look()), "");
+    assert!(meters.ends_with("12% (5h 30m)"), "{meters}");
+}
+
+#[test]
+fn the_time_to_the_reset_is_learned_from_stats() {
+    let footer = usual("34% used", Some("12% used"));
+    let stats = format!("{}{footer}", dialog(&["12% used (Limit resets in 2h 3m)"]));
+    let mut overlay = Overlay::new(20, 110, Look::default());
+    let [_, meters] = after(&mut overlay, &stats);
+    assert!(meters.ends_with("12% (2h 3m)"), "{meters}");
+}
+
+#[test]
+fn an_old_line_still_on_the_screen_does_not_move_the_reset() {
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("resets-old.json");
+    let row = "Flash ▬▬▬▬ 12% Resets: 3:00 PM (5h 30m)";
+    // Learned an hour ago, with 4h 30m left now.
+    let then = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 4 * 3600
+        + 30 * 60;
+    let kept = serde_json::json!({"flash": {"at": then, "text": row}});
+    std::fs::write(&file, kept.to_string()).unwrap();
+    let look = Look {
+        resets: Some(file),
+        ..Look::default()
+    };
+    let [_, meters] = after(&mut Overlay::new(20, 110, look), &dialog(&[row]));
+    assert!(meters.ends_with("12% (4h 30m)"), "{meters}");
 }

@@ -116,3 +116,34 @@ fn the_level_can_be_changed_and_ours_removed() {
     );
     assert!(thinking::set(&home, &state, Some("max")).is_err());
 }
+
+#[test]
+fn the_level_in_force_is_the_workspaces_then_the_users_then_high() {
+    let (home, state) = home("level", None);
+    let workspace = home.join("ws");
+    assert_eq!(thinking::level(&home, &workspace), "High");
+    thinking::first_run(&home, &state).unwrap();
+    assert_eq!(thinking::level(&home, &workspace), "Medium");
+    fs::create_dir_all(workspace.join(".gemini")).unwrap();
+    let own = json!({"modelConfigs": {"overrides": [{
+        "match": {"model": "gemini-3.8-flash"},
+        "modelConfig": {"generateContentConfig": {"thinkingConfig": {"thinkingLevel": "LOW"}}}
+    }]}});
+    fs::write(workspace.join(".gemini/settings.json"), own.to_string()).unwrap();
+    assert_eq!(thinking::level(&home, &workspace), "Low");
+}
+
+#[test]
+fn a_model_named_in_the_settings_counts_as_chosen() {
+    let (home, _) = home(
+        "chosen",
+        Some(r#"{"model": {"compressionThreshold": 0.5}}"#),
+    );
+    assert!(!thinking::model_chosen(&home, &home.join("ws")));
+    fs::write(
+        home.join(".gemini/settings.json"),
+        r#"{"model": {"name": "gemini-2.5-pro"}}"#,
+    )
+    .unwrap();
+    assert!(thinking::model_chosen(&home, &home.join("ws")));
+}

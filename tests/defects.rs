@@ -222,6 +222,7 @@ fn parallel(repo: &Path, tasks: &[&str]) -> Parallel {
         verify: None,
         rules: false,
         model: None,
+        default_model: None,
         plan: false,
         own_tools: false,
         permissions: Default::default(),

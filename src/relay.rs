@@ -9,7 +9,7 @@
 //! when its footer is to be painted over. It stays in our process group, so job
 //! control reaches it as before.
 use crate::process;
-use crate::statusline::Overlay;
+use crate::statusline::{Look, Overlay};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -171,14 +171,14 @@ fn copy_size(to: libc::c_int) {
 
 /// Passes what gemini writes on to the terminal, with its footer painted over,
 /// until told to stop and nothing more is waiting.
-fn show(master: File, colour: bool, stop: &AtomicBool) {
+fn show(master: File, look: Look, stop: &AtomicBool) {
     let fd = master.as_raw_fd();
     let dimensions = |size: Option<libc::winsize>| {
         size.filter(|s| s.ws_row > 0 && s.ws_col > 0)
             .map_or((24, 80), |s| (s.ws_row, s.ws_col))
     };
     let mut known = dimensions(terminal_size());
-    let mut overlay = Some(Overlay::new(known.0, known.1, colour));
+    let mut overlay = Some(Overlay::new(known.0, known.1, look));
     let mut buffer = [0; 1 << 16];
     let mut stopping = None;
     // A terminal that is gone takes nothing, but gemini is still drained.
@@ -330,8 +330,8 @@ pub struct Relay {
 
 impl Relay {
     /// Returns what gemini is to use, and the relay that serves it. With
-    /// `colour` given, its footer is painted over, in colour or not.
-    pub fn start(colour: Option<bool>) -> io::Result<(Ends, Self)> {
+    /// `look` given, its footer is painted over.
+    pub fn start(look: Option<Look>) -> io::Result<(Ends, Self)> {
         let before = modes(libc::STDIN_FILENO)?;
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: openpty fills in the descriptors; the name and size are not
@@ -354,14 +354,15 @@ impl Relay {
         copy_size(master.as_raw_fd());
         let copy = || slave.try_clone().map(Stdio::from);
         let input = copy()?;
-        let output = match colour {
+        let painted = look.is_some();
+        let output = match &look {
             Some(_) => Some((copy()?, copy()?)),
             None => None,
         };
         let shown = master.try_clone()?;
         process::restore_on_termination(before);
         let mut ours = raw(before);
-        if colour.is_some() {
+        if painted {
             // gemini's terminal has already done to the output what ours would.
             ours.c_oflag &= !libc::OPOST;
         }
@@ -370,11 +371,11 @@ impl Relay {
         let stopped = Arc::clone(&stop);
         let mut threads = vec![thread::spawn(move || {
             // Without a terminal to read there is nothing left to pass on.
-            let _ = forward(master, slave, ours, colour.is_none(), &stopped);
+            let _ = forward(master, slave, ours, !painted, &stopped);
         })];
-        if let Some(colour) = colour {
+        if let Some(look) = look {
             let stopped = Arc::clone(&stop);
-            threads.push(thread::spawn(move || show(shown, colour, &stopped)));
+            threads.push(thread::spawn(move || show(shown, look, &stopped)));
         }
         Ok((
             Ends { input, output },

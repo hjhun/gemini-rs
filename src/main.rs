@@ -50,7 +50,8 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
       --agent-path <p>   gemini-cli executable (default: gemini)
   -c, --continue         resume the last session of this workspace
       --resume <id>      resume a session
-      --model <id>       choose a model
+      --model <id>       choose a model (default: gemini-3.8-flash, unless
+                         GEMINI_MODEL or gemini's settings name one)
       --thinking <l>     how hard gemini-3.8-flash thinks: low, medium (set the
                          first time), high, or default to take ours out; kept in
                          gemini's settings.json, so plain gemini too
@@ -96,6 +97,7 @@ struct Options {
     resume: Option<String>,
     continue_last: bool,
     model: Option<String>,
+    default_model: Option<String>,
     /// `--thinking`, to be written to gemini-cli's settings.
     thinking: Option<String>,
     plan: bool,
@@ -133,6 +135,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         resume: None,
         continue_last: false,
         model: None,
+        default_model: None,
         thinking: None,
         plan: false,
         yolo: false,
@@ -236,6 +239,7 @@ fn setup(options: &Options, model: Option<String>) -> Setup {
         rules: options.rules,
         delegate: options.subagents,
         model,
+        default_model: options.default_model.clone(),
     }
 }
 
@@ -349,6 +353,7 @@ fn parallel(
         verify: check.map(String::from),
         rules: options.rules,
         model,
+        default_model: options.default_model.clone(),
         plan,
         own_tools: options.own_tools,
         permissions: permissions(workspace)?,
@@ -794,7 +799,7 @@ fn sandbox(options: &Options, workspace: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn run(options: Options) -> io::Result<bool> {
+fn run(mut options: Options) -> io::Result<bool> {
     if options.remove_extension {
         native::remove_extension(&options.agent)?;
         println!("the gemini-rs extension was removed");
@@ -802,6 +807,12 @@ fn run(options: Options) -> io::Result<bool> {
     }
     thinking_level(options.thinking.as_deref())?;
     let workspace = options.cwd.canonicalize()?;
+    // Ours to start with, unless a model has been chosen somewhere.
+    if std::env::var_os("GEMINI_MODEL").is_none()
+        && !thinking::model_chosen(&rules::home(), &workspace)
+    {
+        options.default_model = Some(thinking::MODEL.to_string());
+    }
     sandbox(&options, &workspace)?;
     process::catch_interrupts();
     let terminal = io::stdin().is_terminal() && io::stdout().is_terminal();

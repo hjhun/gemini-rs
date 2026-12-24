@@ -106,6 +106,44 @@ fn add(settings: &mut Map<String, Value>, new: Value) -> io::Result<()> {
     Ok(())
 }
 
+/// How hard `MODEL` thinks in `workspace`, as gemini-cli would have it: what the
+/// workspace's settings say, then the user's, and HIGH without either.
+pub fn level(home: &Path, workspace: &Path) -> String {
+    let said = |root: &Path| {
+        let settings = settings::read(root).ok().flatten()?;
+        let configs = settings.get("modelConfigs")?;
+        let level = |config: &Value| {
+            let level = &config["generateContentConfig"]["thinkingConfig"]["thinkingLevel"];
+            level.as_str().map(String::from)
+        };
+        ["customOverrides", "overrides"]
+            .iter()
+            .flat_map(|key| configs[key].as_array().into_iter().flatten().rev())
+            .filter(|o| o["match"]["model"] == MODEL)
+            .find_map(|o| level(&o["modelConfig"]))
+            .or_else(|| {
+                ["customAliases", "aliases"]
+                    .iter()
+                    .find_map(|key| level(&configs[key][MODEL]["modelConfig"]))
+            })
+    };
+    let level = said(workspace)
+        .or_else(|| said(home))
+        .unwrap_or_else(|| "high".into());
+    let mut letters = level.chars();
+    letters.next().map_or(String::new(), |first| {
+        first.to_uppercase().collect::<String>() + &letters.as_str().to_lowercase()
+    })
+}
+
+/// Whether the settings of `home` or `workspace` already choose a model.
+pub fn model_chosen(home: &Path, workspace: &Path) -> bool {
+    [home, workspace].iter().any(|root| {
+        let settings = settings::read(root).ok().flatten();
+        settings.is_some_and(|s| s.get("model").is_some_and(|m| m["name"].is_string()))
+    })
+}
+
 /// Sets MEDIUM the first time gemini-rs runs where gemini-cli has been set up,
 /// unless the user has said otherwise. Never again after that.
 pub fn first_run(home: &Path, state: &Path) -> io::Result<Outcome> {

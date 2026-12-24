@@ -10,6 +10,8 @@ use crate::rules;
 use crate::sandbox;
 use crate::session::{self, Setup};
 use crate::state;
+use crate::statusline::Look;
+use crate::thinking;
 use crate::turns;
 use serde_json::{Value, json};
 use std::ffi::OsStr;
@@ -373,7 +375,7 @@ pub fn run(
     }
     host.0.tools = endpoint;
     command.args(args);
-    if let Some(model) = &setup.model {
+    if let Some(model) = setup.model.as_ref().or(setup.default_model.as_ref()) {
         command.args(["--model", model]);
     }
     let parent = std::process::id();
@@ -390,9 +392,15 @@ pub fn run(
     }
     let mut typing = None;
     if relay && io::stdin().is_terminal() && io::stdout().is_terminal() {
-        let colour =
-            statusline.then(|| std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()));
-        match Relay::start(colour) {
+        let look = statusline.then(|| Look {
+            colour: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
+            effort: Some((
+                thinking::MODEL.to_string(),
+                thinking::level(&home, workspace),
+            )),
+            resets: Some(state::dir().join("resets.json")),
+        });
+        match Relay::start(look) {
             Ok((ends, relay)) => {
                 command.stdin(ends.input);
                 if let Some((output, errors)) = ends.output {
