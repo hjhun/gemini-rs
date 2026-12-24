@@ -107,7 +107,14 @@ fn allowed() -> String {
 [[rule]]
 mcpName = "{SERVER}"
 toolName = ["read", "list", "search", "find_files", "process_output",
-  "stop_process", "check", "plan", "delegate", "review"]
+  "stop_process", "check", "delegate", "review"]
+decision = "allow"
+priority = 100
+
+# Full name and no mcpName: gemini-cli takes a bare "plan" for a typo of
+# "glob" and warns at every start.
+[[rule]]
+toolName = "mcp_{SERVER}_plan"
 decision = "allow"
 priority = 100
 
@@ -408,4 +415,89 @@ pub fn run(
         eprintln!("{NO_HOOKS}");
     }
     Ok(status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ALL_BUILTIN_TOOL_NAMES` of gemini-cli 0.74.1.
+    const BUILTIN: [&str; 27] = [
+        "glob",
+        "write_todos",
+        "write_file",
+        "google_web_search",
+        "web_fetch",
+        "replace",
+        "run_shell_command",
+        "grep_search",
+        "read_many_files",
+        "read_file",
+        "list_directory",
+        "activate_skill",
+        "ask_user",
+        "tracker_create_task",
+        "tracker_update_task",
+        "tracker_get_task",
+        "tracker_list_tasks",
+        "tracker_add_dependency",
+        "tracker_visualize",
+        "get_internal_docs",
+        "enter_plan_mode",
+        "exit_plan_mode",
+        "update_topic",
+        "complete_task",
+        "invoke_agent",
+        "read_mcp_resource",
+        "list_mcp_resources",
+    ];
+
+    fn distance(a: &str, b: &str) -> usize {
+        let mut row: Vec<usize> = (0..=b.len()).collect();
+        for (i, x) in a.bytes().enumerate() {
+            let mut before = std::mem::replace(&mut row[0], i + 1);
+            for (j, y) in b.bytes().enumerate() {
+                let cost = before + usize::from(x != y);
+                before = row[j + 1];
+                row[j + 1] = cost.min(row[j] + 1).min(before + 1);
+            }
+        }
+        row[b.len()]
+    }
+
+    /// The quoted names on the `toolName` lines of a policy.
+    fn tool_names(policy: &str) -> Vec<&str> {
+        policy
+            .split("toolName = ")
+            .skip(1)
+            .flat_map(|rest| {
+                let end = if rest.starts_with('[') { ']' } else { '\n' };
+                let value = rest.split(end).next().unwrap_or_default();
+                value.split('"').skip(1).step_by(2)
+            })
+            .collect()
+    }
+
+    /// gemini-cli warns at startup about a name, `mcpName` or not, that is
+    /// within three letters of one of its own.
+    #[test]
+    fn no_allowed_name_reads_to_gemini_as_a_typo() {
+        let policy = allowed();
+        let names = tool_names(&policy);
+        assert!(names.contains(&"read"), "{names:?}");
+        for name in names {
+            let near = BUILTIN.iter().find(|own| distance(name, own) <= 3);
+            assert!(
+                BUILTIN.contains(&name) || near.is_none(),
+                "{name} is taken for {near:?}"
+            );
+        }
+        // `mcpName` would put the server's prefix on the full name again.
+        let rule = policy
+            .split("[[rule]]")
+            .find(|rule| rule.contains(&format!("\"mcp_{SERVER}_plan\"")))
+            .expect("plan stays allowed");
+        assert!(rule.contains("decision = \"allow\""), "{rule}");
+        assert!(!rule.contains("mcpName ="), "{rule}");
+    }
 }
