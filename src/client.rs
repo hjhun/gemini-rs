@@ -225,7 +225,16 @@ pub struct Client<T, U> {
     stuck: (String, u32),
     /// The tool call the agent last announced and has not finished.
     running: String,
+    /// How long to wait after `SessionEnd` (exit) before stopping a hung gemini.
+    pub exit_grace: Duration,
+    /// When `SessionEnd` (exit) fired and how many interrupts had occurred.
+    exiting: Option<(Instant, usize)>,
+    /// Whether `host()` had to stop a gemini that hung during exit cleanup.
+    forced_exit: bool,
 }
+
+/// How long gemini-cli gets to finish its own exit cleanup after `SessionEnd`.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
 
 impl<T: Transport, U: Ui> Client<T, U> {
     pub fn new(transport: T, ui: U, workspace: PathBuf) -> Self {
@@ -256,7 +265,14 @@ impl<T: Transport, U: Ui> Client<T, U> {
             quiet: QUIET,
             stuck: (String::new(), 0),
             running: String::new(),
+            exit_grace: EXIT_GRACE,
+            exiting: None,
+            forced_exit: false,
         }
+    }
+
+    pub fn forced_exit(&self) -> bool {
+        self.forced_exit
     }
 
     fn mcp_servers(&self) -> Value {
@@ -314,12 +330,22 @@ impl<T: Transport, U: Ui> Client<T, U> {
         }
     }
 
-    /// Serves the tools until `child`, the gemini on the screen, ends.
+    /// Serves the tools until `child`, the gemini on the screen, ends. If
+    /// `SessionEnd` (exit) fired and `child` hangs during exit cleanup (e.g. a
+    /// stuck hook), stop it after `exit_grace` or on Ctrl-C so the user gets
+    /// their shell back.
     pub fn host(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
         loop {
             self.serve_tools();
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
+            }
+            if let Some((since, interrupts)) = self.exiting {
+                let nudged = self.interrupts.load(Ordering::SeqCst) > interrupts;
+                if nudged || since.elapsed() >= self.exit_grace {
+                    self.forced_exit = true;
+                    return terminate_child(child);
+                }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -390,6 +416,14 @@ impl<T: Transport, U: Ui> Client<T, U> {
                     return json!({"decision": "deny", "reason": reason});
                 }
                 self.turn_ends()
+            }
+            Some("SessionEnd") => {
+                if matches!(input["reason"].as_str(), Some("exit" | "prompt_input_exit")) {
+                    self.exiting.get_or_insert_with(|| {
+                        (Instant::now(), self.interrupts.load(Ordering::SeqCst))
+                    });
+                }
+                json!({})
             }
             _ => json!({}),
         }
@@ -1156,6 +1190,22 @@ impl<T: Transport, U: Ui> Client<T, U> {
     }
 }
 
+fn terminate_child(child: &mut Child) -> io::Result<ExitStatus> {
+    // SAFETY: kill only takes a pid we own and a signal number.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    child.wait()
+}
+
 fn tool_request(call: &Value) -> ToolRequest {
     let items = |key: &str| call[key].as_array().into_iter().flatten();
     let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
@@ -1240,5 +1290,57 @@ mod tests {
             "{listed}"
         );
         assert!(listed["systemMessage"].is_null(), "{listed}");
+    }
+
+    #[test]
+    fn host_stops_child_that_hangs_after_session_end_exit() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixStream;
+        use std::process::Command;
+
+        let mut client = Client::new(DummyTransport, DummyUi, PathBuf::from("."));
+        client.hosted = true;
+        client.exit_grace = Duration::from_millis(200);
+        let endpoint = Endpoint::open().unwrap();
+        let sock = endpoint.socket();
+        client.tools = Some(endpoint);
+
+        // Simulate a gemini-cli that hangs forever during exit cleanup.
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let notifier = std::thread::spawn(move || {
+            // SessionEnd with reason "clear" must not stop the child.
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            let clear = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "grs/hook",
+                "params": {"hook_event_name": "SessionEnd", "reason": "clear"}
+            });
+            writeln!(stream, "{clear}").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+
+            // SessionEnd with reason "exit" starts the exit watchdog.
+            let mut stream = UnixStream::connect(&sock).unwrap();
+            let exit = json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "grs/hook",
+                "params": {"hook_event_name": "SessionEnd", "reason": "exit"}
+            });
+            writeln!(stream, "{exit}").unwrap();
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+        });
+
+        let started = Instant::now();
+        let status = client.host(&mut child).unwrap();
+        notifier.join().unwrap();
+        assert!(client.forced_exit(), "expected watchdog to stop child");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "host hung for {:?} (status={status})",
+            started.elapsed()
+        );
     }
 }

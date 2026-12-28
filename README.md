@@ -253,8 +253,8 @@ sudo apt install gemini-rs
 gemini-rs
 ```
 
-새 버전은 `sudo apt update && sudo apt upgrade`로 받고, 지울 때는
-`sudo apt remove gemini-rs`를 실행합니다.
+새 버전은 `sudo apt update && sudo apt install gemini-rs`(또는
+`sudo apt upgrade`)로 받고, 지울 때는 `sudo apt remove gemini-rs`를 실행합니다.
 
 ### 소스에서 빌드
 

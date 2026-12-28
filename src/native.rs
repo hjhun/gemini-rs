@@ -259,6 +259,7 @@ fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
         "BeforeAgent": hook(60_000),
         // The user's check runs inside this one.
         "AfterAgent": hook(3_600_000),
+        "SessionEnd": hook(5_000),
     }});
     std::fs::create_dir_all(directory.join("hooks"))?;
     std::fs::write(directory.join("hooks/hooks.json"), hooks.to_string())?;
@@ -620,6 +621,9 @@ pub fn run(
     // The terminal is the user's again before anything more is said.
     drop(typing);
     let status = status?;
+    if host.0.forced_exit() {
+        eprintln!("gemini-rs: gemini hung during exit cleanup and was stopped");
+    }
     let listed = host.0.tools.as_ref().is_some_and(|t| t.listed);
     if own_tools && !listed {
         eprintln!(
@@ -630,7 +634,7 @@ pub fn run(
     if host.0.turn.called && host.0.turn.id == 0 {
         eprintln!("{NO_HOOKS}");
     }
-    Ok(status.success())
+    Ok(status.success() || host.0.forced_exit())
 }
 
 #[cfg(test)]
