@@ -1003,14 +1003,18 @@ fn main() -> ExitCode {
     // Started by gemini-cli to reach our tools.
     if args.next_if(|a| a == "mcp-proxy").is_some() {
         // An ACP session names the socket; the extension passes it in the
-        // environment.
+        // environment, which gemini-cli may strip or leave unexpanded.
         let socket = args
             .next()
-            .or_else(|| std::env::var(native::SOCKET).ok())
-            .map(PathBuf::from);
+            .filter(|s| !s.is_empty() && !s.starts_with('$'))
+            .map(PathBuf::from)
+            .or_else(native::session_socket);
         return match mcp::proxy(socket.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("gemini-rs mcp-proxy: {}", sanitize(&error.to_string()));
+                ExitCode::FAILURE
+            }
         };
     }
     // Run by gemini-cli around each turn.

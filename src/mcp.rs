@@ -218,9 +218,11 @@ pub fn answer(
 }
 
 /// The `mcp-proxy` command: stdio to the socket and back. With no socket to
-/// reach, a server with no tools: a gemini started without gemini-rs.
+/// reach, a server with no tools: a gemini started without gemini-rs. If a
+/// socket was named but cannot be reached, return the error instead of
+/// silently serving an empty tool list.
 pub fn proxy(socket: Option<&Path>) -> io::Result<()> {
-    let Some(stream) = socket.and_then(|s| UnixStream::connect(s).ok()) else {
+    let Some(socket) = socket else {
         let mut stdout = io::stdout().lock();
         for line in io::stdin().lock().lines() {
             let message = serde_json::from_str(&line?).unwrap_or(Value::Null);
@@ -232,6 +234,12 @@ pub fn proxy(socket: Option<&Path>) -> io::Result<()> {
         }
         return Ok(());
     };
+    let stream = UnixStream::connect(socket).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot reach {}: {error}", socket.display()),
+        )
+    })?;
     let mut to_socket = stream.try_clone()?;
     thread::spawn(move || {
         let _ = io::copy(&mut io::stdin().lock(), &mut to_socket);

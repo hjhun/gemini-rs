@@ -9,6 +9,7 @@ use crate::relay::Relay;
 use crate::rules;
 use crate::sandbox;
 use crate::session::{self, Setup};
+use crate::settings;
 use crate::state;
 use crate::statusline::Look;
 use crate::thinking;
@@ -35,10 +36,19 @@ pub const SOCKET: &str = "GEMINI_RS_SOCKET";
 pub const NO_HOOKS: &str = "gemini-rs: gemini ran no hooks of gemini-rs, so `gemini-rs undo`, \
      --verify after turns and Esc stopping a command were off";
 
+/// Whether a value from the environment looks like a real socket path rather
+/// than an empty or unexpanded `$GEMINI_RS_SOCKET` placeholder.
+fn usable_socket(value: &[u8]) -> bool {
+    !value.is_empty() && !value.starts_with(b"$")
+}
+
 /// The socket of the session this process was started in. gemini-cli may strip
-/// variables from what its hooks see, so look at the ones it was started with.
-fn session_socket() -> Option<PathBuf> {
-    if let Some(socket) = std::env::var_os(SOCKET) {
+/// variables from what its hooks and MCP servers see, so look at the ones it
+/// was started with.
+pub fn session_socket() -> Option<PathBuf> {
+    if let Some(socket) = std::env::var_os(SOCKET)
+        && usable_socket(socket.as_bytes())
+    {
         return Some(socket.into());
     }
     let mut process = std::os::unix::process::parent_id();
@@ -52,6 +62,7 @@ fn session_socket() -> Option<PathBuf> {
         if let Some(value) = environment
             .split(|byte| *byte == 0)
             .find_map(|entry| entry.strip_prefix(prefix.as_bytes()))
+            .filter(|value| usable_socket(value))
         {
             return Some(OsStr::from_bytes(value).into());
         }
@@ -303,6 +314,188 @@ pub fn remove_extension(agent: &str) -> io::Result<()> {
     )
 }
 
+/// Checks whether `gemini-cli`'s own configuration will prevent the `grs` MCP
+/// server from loading in `workspace`. Returns a human-readable reason if so.
+pub fn own_tools_blocked(home: &Path, workspace: &Path) -> Option<String> {
+    let user = settings::read(home).ok().flatten().unwrap_or_default();
+    let project = settings::read(workspace).ok().flatten().unwrap_or_default();
+    let matches_grs = |name: &str| {
+        let lower = name.trim().to_ascii_lowercase();
+        lower == SERVER || lower == format!("ext:{EXTENSION}:{SERVER}")
+    };
+
+    for cfg in [&user, &project] {
+        if cfg
+            .get("admin")
+            .and_then(|a| a.get("extensions"))
+            .and_then(|e| e.get("enabled"))
+            == Some(&Value::Bool(false))
+        {
+            return Some("extensions are disabled by admin.extensions.enabled".into());
+        }
+        if cfg
+            .get("admin")
+            .and_then(|a| a.get("mcp"))
+            .and_then(|m| m.get("enabled"))
+            == Some(&Value::Bool(false))
+        {
+            return Some("MCP servers are disabled by admin.mcp.enabled".into());
+        }
+    }
+
+    // Workspace settings override user settings when present.
+    let mcp_list = |key: &str| {
+        project
+            .get("mcp")
+            .and_then(|m| m.get(key))
+            .or_else(|| user.get("mcp").and_then(|m| m.get(key)))
+            .and_then(Value::as_array)
+    };
+    if let Some(allowed) = mcp_list("allowed")
+        && !allowed.iter().filter_map(Value::as_str).any(matches_grs)
+    {
+        return Some(format!(
+            "MCP server '{SERVER}' is not in mcp.allowed (add \"{SERVER}\" or \
+             \"ext:{EXTENSION}:{SERVER}\" to settings.json)"
+        ));
+    }
+    if let Some(excluded) = mcp_list("excluded")
+        && excluded.iter().filter_map(Value::as_str).any(matches_grs)
+    {
+        return Some(format!(
+            "MCP server '{SERVER}' is blocked by mcp.excluded in settings.json"
+        ));
+    }
+
+    if !extension_enabled(home, workspace) {
+        return Some(format!(
+            "the {EXTENSION} extension is disabled for this workspace \
+             (run `gemini extensions enable {EXTENSION}`)"
+        ));
+    }
+
+    if !mcp_server_enabled(home) {
+        return Some(format!(
+            "MCP server '{SERVER}' is disabled in mcp-server-enablement.json \
+             (run `gemini mcp enable {SERVER}`)"
+        ));
+    }
+
+    let folder_trust_enabled = user
+        .get("security")
+        .and_then(|s| s.get("folderTrust"))
+        .and_then(|f| f.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if folder_trust_enabled && folder_explicitly_untrusted(home, workspace) {
+        return Some(
+            "this workspace is marked untrusted in trustedFolders.json \
+             (trust the folder to use gemini-rs tools)"
+                .into(),
+        );
+    }
+
+    None
+}
+
+fn with_slashes(path: &str) -> String {
+    let mut s = path.replace('\\', "/");
+    if !s.starts_with('/') {
+        s.insert(0, '/');
+    }
+    if !s.ends_with('/') {
+        s.push('/');
+    }
+    s
+}
+
+/// Mirrors gemini-cli's `ExtensionEnablementManager.isEnabled`.
+fn extension_enabled(home: &Path, workspace: &Path) -> bool {
+    let file = home.join(".gemini/extensions/extension-enablement.json");
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return true;
+    };
+    let Ok(config) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    let Some(overrides) = config[EXTENSION]["overrides"].as_array() else {
+        return true;
+    };
+    let current = with_slashes(&workspace.to_string_lossy());
+    let mut enabled = true;
+    for rule in overrides.iter().filter_map(Value::as_str) {
+        let is_disable = rule.starts_with('!');
+        let rest = rule.strip_prefix('!').unwrap_or(rule);
+        let include_subdirs = rest.ends_with('*');
+        let base = rest.strip_suffix('*').unwrap_or(rest);
+        let matched = if include_subdirs {
+            current.starts_with(base)
+        } else {
+            current == with_slashes(base)
+        };
+        if matched {
+            enabled = !is_disable;
+        }
+    }
+    enabled
+}
+
+/// Mirrors gemini-cli's `McpServerEnablementManager.isFileEnabled`.
+fn mcp_server_enabled(home: &Path) -> bool {
+    let file = home.join(".gemini/mcp-server-enablement.json");
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return true;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return true;
+    };
+    let full = format!("ext:{EXTENSION}:{SERVER}");
+    for (key, value) in map {
+        let lower = key.trim().to_ascii_lowercase();
+        if (lower == SERVER || lower == full) && value["enabled"] == Value::Bool(false) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True only when `trustedFolders.json` explicitly marks `workspace` (or its
+/// longest matching ancestor) as `DO_NOT_TRUST`. Unknown folders return false
+/// so interactive `gemini-cli` can still prompt the user to trust them.
+fn folder_explicitly_untrusted(home: &Path, workspace: &Path) -> bool {
+    let file = home.join(".gemini/trustedFolders.json");
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let real_ws = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let mut longest: Option<(usize, &str)> = None;
+    for (rule_path, level) in &map {
+        let Some(level) = level.as_str() else {
+            continue;
+        };
+        let path = Path::new(rule_path);
+        let effective = if level == "TRUST_PARENT" {
+            path.parent().unwrap_or(path)
+        } else {
+            path
+        };
+        let real_effective = effective
+            .canonicalize()
+            .unwrap_or_else(|_| effective.to_path_buf());
+        if real_ws.starts_with(&real_effective)
+            && longest.is_none_or(|(len, _)| rule_path.len() > len)
+        {
+            longest = Some((rule_path.len(), level));
+        }
+    }
+    matches!(longest, Some((_, "DO_NOT_TRUST")))
+}
+
 /// Runs gemini-cli on the terminal until the user leaves it. `args` are passed
 /// on to it.
 pub fn run(
@@ -315,6 +508,15 @@ pub fn run(
 ) -> io::Result<bool> {
     let home = rules::home();
     let mut own_tools = setup.own_tools;
+    if own_tools && let Some(reason) = own_tools_blocked(&home, workspace) {
+        if sandbox::enabled() {
+            return Err(io::Error::other(format!(
+                "gemini will not load gemini-rs's tools ({reason}), and its own are not sandboxed"
+            )));
+        }
+        eprintln!("gemini-rs: {reason}\ngemini-rs: starting gemini with its own tools only");
+        own_tools = false;
+    }
     let endpoint = match ensure_extension(&setup.agent, &home) {
         Ok(()) => Some(Endpoint::open()?),
         // Its own commands would run outside the sandbox.
@@ -513,5 +715,57 @@ mod tests {
             .expect("plan stays allowed");
         assert!(rule.contains("decision = \"allow\""), "{rule}");
         assert!(!rule.contains("mcpName ="), "{rule}");
+    }
+
+    #[test]
+    fn own_tools_blocked_checks_allowlist_excludelist_admin_and_trust() {
+        let root = std::env::temp_dir().join(format!("gemini-rs-preflight-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Clean home/workspace: allowed.
+        assert_eq!(own_tools_blocked(&home, &ws), None);
+
+        // mcp.allowed with full extension server id allows grs.
+        std::fs::write(
+            home.join(".gemini/settings.json"),
+            r#"{"mcp": {"allowed": ["ext:gemini-rs:grs"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(own_tools_blocked(&home, &ws), None);
+
+        // mcp.excluded blocks grs.
+        std::fs::write(
+            home.join(".gemini/settings.json"),
+            r#"{"mcp": {"excluded": ["grs"]}}"#,
+        )
+        .unwrap();
+        assert!(own_tools_blocked(&home, &ws).is_some_and(|r| r.contains("mcp.excluded")));
+
+        // admin.mcp.enabled = false blocks grs.
+        std::fs::write(
+            home.join(".gemini/settings.json"),
+            r#"{"admin": {"mcp": {"enabled": false}}}"#,
+        )
+        .unwrap();
+        assert!(own_tools_blocked(&home, &ws).is_some_and(|r| r.contains("admin.mcp.enabled")));
+
+        // folderTrust disabled ignores DO_NOT_TRUST.
+        std::fs::write(
+            home.join(".gemini/settings.json"),
+            r#"{"security": {"folderTrust": {"enabled": false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".gemini/trustedFolders.json"),
+            json!({ ws.display().to_string(): "DO_NOT_TRUST" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(own_tools_blocked(&home, &ws), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

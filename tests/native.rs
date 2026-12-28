@@ -174,3 +174,140 @@ fn yolo_starts_the_gemini_screen_in_yolo_mode() {
     let args = read(&dir, "args");
     assert!(args.contains("--approval-mode\nyolo\n"), "{args}");
 }
+
+#[test]
+fn mcp_proxy_fails_instead_of_serving_empty_tools_when_socket_is_unreachable() {
+    let mut child = Command::new(BIN)
+        .arg("mcp-proxy")
+        .env("GEMINI_RS_SOCKET", "/nonexistent/gemini-rs-missing.sock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let _ = writeln!(child.stdin.take().unwrap(), "{list}");
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        !out.status.success(),
+        "expected failure on unreachable socket, got stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn mcp_proxy_recovers_socket_from_parent_when_env_is_cleared_or_unexpanded() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    let dir = workspace("proxy-parent");
+    let sock = dir.join("run/s");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "read"}]}});
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    for override_env in ["", "$GEMINI_RS_SOCKET"] {
+        let mut child = Command::new("sh")
+            .args(["-c", r#"GEMINI_RS_SOCKET="$1" "$2" mcp-proxy"#])
+            .arg("--")
+            .arg(override_env)
+            .arg(BIN)
+            .env("GEMINI_RS_SOCKET", &sock)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{list}").unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "override={override_env:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            reply["result"]["tools"][0]["name"], "read",
+            "override={override_env:?} reply={reply}"
+        );
+    }
+    server.join().unwrap();
+}
+
+#[test]
+fn falls_back_to_gemini_tools_when_grs_is_blocked_by_mcp_allowed() {
+    let dir = workspace("mcp-allowed");
+    fs::create_dir_all(dir.join("home/.gemini")).unwrap();
+    fs::write(
+        dir.join("home/.gemini/settings.json"),
+        r#"{"mcp": {"allowed": ["other-server"]}}"#,
+    )
+    .unwrap();
+    let out = start(&dir, "", &[]);
+    assert!(!read(&dir, "args").contains("--policy"), "{out}");
+    assert!(read(&dir, "system.md").is_empty(), "{out}");
+    assert!(out.contains("mcp.allowed"), "{out}");
+}
+
+#[test]
+fn falls_back_to_gemini_tools_when_extension_is_disabled() {
+    let dir = workspace("ext-disabled");
+    fs::create_dir_all(dir.join("home/.gemini/extensions")).unwrap();
+    fs::write(
+        dir.join("home/.gemini/extensions/extension-enablement.json"),
+        r#"{"gemini-rs": {"overrides": ["!/*"]}}"#,
+    )
+    .unwrap();
+    let out = start(&dir, "", &[]);
+    assert!(!read(&dir, "args").contains("--policy"), "{out}");
+    assert!(read(&dir, "system.md").is_empty(), "{out}");
+    assert!(out.contains("extension"), "{out}");
+}
+
+#[test]
+fn falls_back_to_gemini_tools_when_grs_is_disabled_in_mcp_enablement() {
+    let dir = workspace("mcp-disabled");
+    fs::create_dir_all(dir.join("home/.gemini")).unwrap();
+    fs::write(
+        dir.join("home/.gemini/mcp-server-enablement.json"),
+        r#"{"grs": {"enabled": false}}"#,
+    )
+    .unwrap();
+    let out = start(&dir, "", &[]);
+    assert!(!read(&dir, "args").contains("--policy"), "{out}");
+    assert!(read(&dir, "system.md").is_empty(), "{out}");
+    assert!(out.contains("disabled"), "{out}");
+}
+
+#[test]
+fn falls_back_to_gemini_tools_when_folder_is_explicitly_untrusted() {
+    let dir = workspace("untrusted");
+    fs::create_dir_all(dir.join("home/.gemini")).unwrap();
+    let ws = dir.join("ws");
+    fs::write(
+        dir.join("home/.gemini/trustedFolders.json"),
+        json!({ ws.display().to_string(): "DO_NOT_TRUST" }).to_string(),
+    )
+    .unwrap();
+    let out = start(&dir, "", &[]);
+    assert!(!read(&dir, "args").contains("--policy"), "{out}");
+    assert!(read(&dir, "system.md").is_empty(), "{out}");
+    assert!(out.contains("trust"), "{out}");
+}

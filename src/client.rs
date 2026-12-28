@@ -443,8 +443,23 @@ impl<T: Transport, U: Ui> Client<T, U> {
         if let Some(open) = self.ledger.open_items() {
             context += &format!("\nYour list (plan tool):\n{open}");
         }
-        json!({"hookSpecificOutput": {
-            "hookEventName": "BeforeAgent", "additionalContext": context}})
+        let tools_missing = self.files && !self.tools.as_ref().is_some_and(|t| t.listed);
+        if tools_missing {
+            context += "\nWARNING: gemini-rs workspace tools (mcp_grs_*) were not loaded by \
+                        gemini-cli in this session. Do not call mcp_grs_* tools; tell the user \
+                        to check extension/MCP/folder-trust settings or restart with \
+                        `gemini-rs --gemini-tools`.";
+        }
+        let mut response = json!({"hookSpecificOutput": {
+            "hookEventName": "BeforeAgent", "additionalContext": context}});
+        if tools_missing {
+            response["systemMessage"] = json!(
+                "gemini-rs: workspace tools (mcp_grs_*) were not loaded by gemini-cli; \
+                 check extension/MCP/folder-trust settings or restart with \
+                 `gemini-rs --gemini-tools`"
+            );
+        }
+        response
     }
 
     /// What to say to a turn that is about to end with its code never built or
@@ -1168,5 +1183,62 @@ fn tool_request(call: &Value) -> ToolRequest {
                 new: text(&item["newText"]),
             })
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyTransport;
+    impl Transport for DummyTransport {
+        fn send(&mut self, _: &Value) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+        fn recv(&mut self, _: Option<Duration>) -> io::Result<Value> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    struct DummyUi;
+    impl Ui for DummyUi {
+        fn agent_text(&mut self, _: &str) {}
+        fn notice(&mut self, _: &str) {}
+        fn approve(&mut self, _: &ToolRequest) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn before_agent_warns_when_own_tools_were_never_listed() {
+        let mut client = Client::new(DummyTransport, DummyUi, PathBuf::from("."));
+        client.files = true;
+        client.hosted = true;
+        client.tools = Some(Endpoint::open().unwrap());
+
+        let missing = client.turn_begins("hello");
+        assert!(
+            missing["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .is_some_and(|s| s.contains("mcp_grs_*")),
+            "{missing}"
+        );
+        assert!(
+            missing["systemMessage"]
+                .as_str()
+                .is_some_and(|s| s.contains("mcp_grs_*")),
+            "{missing}"
+        );
+
+        client.tools.as_mut().unwrap().listed = true;
+        let listed = client.turn_begins("hello again");
+        assert!(
+            !listed["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("mcp_grs_*"),
+            "{listed}"
+        );
+        assert!(listed["systemMessage"].is_null(), "{listed}");
     }
 }
