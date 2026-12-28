@@ -463,9 +463,32 @@ pub fn run_command(
     interrupts: &AtomicUsize,
     watch: &mut verify::Watch,
 ) -> Result<String, String> {
-    let ran = verify::run_watched(command, directory, interrupts, LIMIT, timeout, watch)
-        .map_err(|e| e.to_string())?;
-    let status = if ran.timed_out {
+    run_command_with(command, directory, timeout, interrupts, false, watch)
+}
+
+/// Runs a command, optionally auto-answering safe shell confirmation prompts
+/// (and stopping on password/secret prompts) when `auto_confirm` is enabled.
+pub fn run_command_with(
+    command: &str,
+    directory: &Path,
+    timeout: Duration,
+    interrupts: &AtomicUsize,
+    auto_confirm: bool,
+    watch: &mut verify::Watch,
+) -> Result<String, String> {
+    let ran = verify::run_watched_with(
+        command,
+        directory,
+        interrupts,
+        LIMIT,
+        timeout,
+        auto_confirm,
+        watch,
+    )
+    .map_err(|e| e.to_string())?;
+    let status = if ran.blocked_secret {
+        "stopped: command prompted for a password or secret (not auto-answered in yolo mode)".into()
+    } else if ran.timed_out {
         format!(
             "timed out after {}s and was stopped, with no output for the last {}s. If it \
              was waiting for input, use non-interactive options; run a server or watcher \

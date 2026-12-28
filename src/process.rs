@@ -1,6 +1,8 @@
 use crate::client::Transport;
 use serde_json::Value;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -125,6 +127,64 @@ pub(crate) fn shell(command: &str, directory: &Path) -> Command {
         });
     }
     shell
+}
+
+/// A shell command attached to a PTY of its own, for yolo mode where safe
+/// confirmation prompts are answered automatically. Echo and ONLCR are off so
+/// output keeps Unix line endings and auto-answers are not echoed back.
+pub(crate) fn shell_pty(command: &str, directory: &Path) -> io::Result<(Command, File)> {
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty fills in the descriptors; name, termios and winsize are omitted.
+    if unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created by openpty and belong to nothing else.
+    let (master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+    // Prevent the child from inheriting master so EIO arrives when the child exits.
+    // SAFETY: only sets FD_CLOEXEC on a descriptor we own.
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: zeroed termios is valid for tcgetattr/tcsetattr on our slave fd.
+    unsafe {
+        let mut modes: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(slave.as_raw_fd(), &mut modes) == 0 {
+            modes.c_lflag &= !libc::ECHO;
+            modes.c_oflag &= !libc::ONLCR;
+            libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &modes);
+        }
+    }
+    let stdin = Stdio::from(slave.try_clone()?);
+    let stdout = Stdio::from(slave.try_clone()?);
+    let stderr = Stdio::from(slave);
+    let mut shell = crate::sandbox::shell(directory);
+    shell
+        .args(["-c", command])
+        .current_dir(directory)
+        .envs(UNATTENDED)
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr);
+    // SAFETY: between fork and exec only async-signal-safe calls are made.
+    unsafe {
+        shell.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0);
+            Ok(())
+        });
+    }
+    Ok((shell, master))
 }
 
 /// The length of `bytes` without a character still unfinished at its end.

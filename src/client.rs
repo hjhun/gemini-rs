@@ -211,6 +211,8 @@ pub struct Client<T, U> {
     pub delegate: Option<Box<Delegate>>,
     /// Behind gemini-cli's own screen, which does the asking.
     pub hosted: bool,
+    /// Started in yolo mode: auto-confirm safe interactive shell prompts.
+    pub yolo: bool,
     background: Background,
     /// An image or PDF that goes along with the current tool result.
     attachment: Option<Value>,
@@ -269,6 +271,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
             on_edit: None,
             delegate: None,
             hosted: false,
+            yolo: false,
             background: Background::default(),
             attachment: None,
             permissions: Permissions::default(),
@@ -826,6 +829,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 directory,
                 timeout,
             } => {
+                let auto_confirm = self.yolo || self.info.access == Access::Auto;
                 let progress = &mut self.progress;
                 let mut watch = |elapsed, output: &[u8]| {
                     if let Some(progress) = progress {
@@ -838,7 +842,14 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 } else {
                     timeout.min(SESSION_CALL)
                 };
-                tools::run_command(&command, &directory, timeout, self.interrupts, &mut watch)?
+                tools::run_command_with(
+                    &command,
+                    &directory,
+                    timeout,
+                    self.interrupts,
+                    auto_confirm,
+                    &mut watch,
+                )?
             }
             Job::Attach { path, mime } => {
                 self.attachment = Some(tools::attachment(&path, mime)?);

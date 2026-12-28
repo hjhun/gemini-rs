@@ -1,3 +1,4 @@
+pub mod autoprompt;
 pub mod background;
 pub mod client;
 pub mod commands;

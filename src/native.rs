@@ -189,6 +189,7 @@ impl Host {
     /// asked. gemini-cli does not tell us when the mode is changed later.
     pub fn set_yolo(&mut self, yolo: bool) {
         self.0.ui.yolo = yolo;
+        self.0.yolo = yolo;
     }
     /// Has a turn that changed files pass `command`, asking for up to `retries`
     /// fixes.

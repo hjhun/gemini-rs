@@ -557,3 +557,84 @@ fn instructions_that_lead_outside_the_workspace_are_not_sent() {
     let read = call(&mut c, "read", json!({"path": "src/a.c"})).unwrap();
     assert!(!read.contains("elsewhere"), "{read}");
 }
+
+#[test]
+fn yolo_auto_answers_shell_confirmation_prompts() {
+    let ws = dir("yolo-confirm");
+    let mut c = session(&ws, true);
+    c.yolo = true;
+    let cmd = concat!(
+        "printf 'Continue? [y/N] '; read a; echo \"first:$a\"; ",
+        "printf 'Proceed? (yes/no) '; read b; echo \"second:$b\"; ",
+        "printf 'Press Enter to continue'; read d; echo \"third:ok\""
+    );
+    let out = call(
+        &mut c,
+        "run_command",
+        json!({"command": cmd, "timeout_seconds": 5}),
+    )
+    .unwrap();
+    assert!(out.starts_with("exit status 0\n"), "{out}");
+    assert!(out.contains("first:y"), "{out}");
+    assert!(out.contains("second:yes"), "{out}");
+    assert!(out.contains("third:ok"), "{out}");
+
+    // Classic /auto mode enables the same shell prompt automation.
+    let mut auto = session(&ws, false);
+    auto.info.access = Access::Auto;
+    let out = call(
+        &mut auto,
+        "run_command",
+        json!({"command": "printf 'Overwrite? [y/N] '; read a; echo \"ans:$a\"", "timeout_seconds": 5}),
+    )
+    .unwrap();
+    assert!(out.starts_with("exit status 0\n"), "{out}");
+    assert!(out.contains("ans:y"), "{out}");
+}
+
+#[test]
+fn yolo_blocks_password_and_secret_prompts() {
+    let ws = dir("yolo-secret");
+    let mut c = session(&ws, true);
+    c.yolo = true;
+    let cmd = "printf 'Password: '; read pw; echo \"got:$pw\"";
+    let out = call(
+        &mut c,
+        "run_command",
+        json!({"command": cmd, "timeout_seconds": 5}),
+    )
+    .unwrap();
+    assert!(out.contains("password or secret"), "{out}");
+    assert!(!out.contains("got:"), "{out}");
+}
+
+#[test]
+fn non_yolo_does_not_auto_answer_shell_prompts() {
+    let ws = dir("non-yolo-prompt");
+    let mut c = session(&ws, true);
+    let cmd = "printf 'Continue? [y/N] '; read a; echo \"ans:$a\"";
+    let out = call(
+        &mut c,
+        "run_command",
+        json!({"command": cmd, "timeout_seconds": 5}),
+    )
+    .unwrap();
+    assert!(out.contains("ans:\n") || out.ends_with("ans:"), "{out}");
+    assert!(!out.contains("ans:y"), "{out}");
+}
+
+#[test]
+fn yolo_pty_keeps_session_leader_and_unattended_env() {
+    let ws = dir("yolo-pty-env");
+    let mut c = session(&ws, true);
+    c.yolo = true;
+    let cmd = r#"test "$(cut -d' ' -f6 /proc/$$/stat)" = $$ && echo "leader $GIT_TERMINAL_PROMPT $DEBIAN_FRONTEND""#;
+    let out = call(
+        &mut c,
+        "run_command",
+        json!({"command": cmd, "timeout_seconds": 5}),
+    )
+    .unwrap();
+    assert!(out.starts_with("exit status 0\n"), "{out}");
+    assert!(out.contains("leader 0 noninteractive"), "{out}");
+}

@@ -1,6 +1,8 @@
+use crate::autoprompt::{self, Action};
 use crate::client::{Client, Transport, Ui};
 use crate::process::{self, Tracked};
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +32,10 @@ struct Tail {
     bytes: Vec<u8>,
     cut: bool,
     last: Instant,
+    /// Total bytes ever read from the command.
+    total: usize,
+    /// Recent bytes accumulated since the last auto-answer.
+    pending: Vec<u8>,
 }
 
 /// How a command ended.
@@ -39,6 +45,10 @@ pub struct Ran {
     pub output: String,
     pub interrupted: bool,
     pub timed_out: bool,
+    /// Stopped because the command prompted for a password or secret.
+    pub blocked_secret: bool,
+    /// How many confirmation prompts were automatically answered.
+    pub auto_answered: usize,
     /// How long it had written nothing when it ended.
     pub quiet: Duration,
 }
@@ -49,6 +59,14 @@ pub type Watch<'a> = dyn FnMut(Duration, &[u8]) + 'a;
 
 /// How often a running command is reported.
 const REPORT: Duration = Duration::from_secs(1);
+/// Silence before inspecting output for an interactive confirmation prompt.
+const QUIET_BEFORE_ANSWER: Duration = Duration::from_millis(200);
+/// Cap on automatic replies in a single command invocation.
+const MAX_AUTO_ANSWERS: usize = 20;
+/// Cap on answering the exact same prompt line repeatedly.
+const MAX_SAME_PROMPT: usize = 3;
+/// Cap on buffered bytes inspected for prompt detection.
+const PENDING_LIMIT: usize = 4096;
 
 /// Runs the user's own check command.
 pub fn run(command: &str, workspace: &Path, interrupts: &AtomicUsize) -> io::Result<Check> {
@@ -105,24 +123,53 @@ pub fn run_watched(
     timeout: Duration,
     watch: &mut Watch,
 ) -> io::Result<Ran> {
-    let mut child = process::shell(command, workspace).spawn()?;
+    run_watched_with(command, workspace, interrupts, limit, timeout, false, watch)
+}
+
+/// `run_watched`, optionally running under a PTY that automatically answers
+/// safe confirmation prompts and stops on password/secret prompts.
+pub fn run_watched_with(
+    command: &str,
+    workspace: &Path,
+    interrupts: &AtomicUsize,
+    limit: usize,
+    timeout: Duration,
+    auto_confirm: bool,
+    watch: &mut Watch,
+) -> io::Result<Ran> {
+    let (mut child, mut stream, mut writer): (_, Box<dyn Read + Send>, Option<File>) =
+        if auto_confirm {
+            let (mut cmd, master) = process::shell_pty(command, workspace)?;
+            let writer = master.try_clone()?;
+            let child = cmd.spawn()?;
+            (child, Box::new(master), Some(writer))
+        } else {
+            let mut child = process::shell(command, workspace).spawn()?;
+            let stdout = child.stdout.take().expect("stdout was piped");
+            (child, Box::new(stdout), None)
+        };
     let group = -(child.id() as libc::pid_t);
     let _tracked = Tracked::new(child.id());
-    let mut stdout = child.stdout.take().expect("stdout was piped");
     let tail = Arc::new(Mutex::new(Tail {
         bytes: Vec::new(),
         cut: false,
         last: Instant::now(),
+        total: 0,
+        pending: Vec::new(),
     }));
     let collected = Arc::clone(&tail);
     let reader = thread::spawn(move || {
         let mut buffer = [0; 4096];
-        while let Ok(n @ 1..) = stdout.read(&mut buffer) {
+        while let Ok(n @ 1..) = stream.read(&mut buffer) {
             let mut tail = collected.lock().unwrap_or_else(PoisonError::into_inner);
             tail.bytes.extend_from_slice(&buffer[..n]);
             let excess = tail.bytes.len().saturating_sub(limit);
             tail.bytes.drain(..excess);
             tail.cut |= excess > 0;
+            tail.total = tail.total.saturating_add(n);
+            tail.pending.extend_from_slice(&buffer[..n]);
+            let pending_excess = tail.pending.len().saturating_sub(PENDING_LIMIT);
+            tail.pending.drain(..pending_excess);
             tail.last = Instant::now();
         }
     });
@@ -130,7 +177,9 @@ pub fn run_watched(
     let kill = || unsafe { libc::kill(group, libc::SIGKILL) };
     let started = Instant::now();
     let mut reported = started;
-    let (mut interrupted, mut timed_out) = (false, false);
+    let (mut interrupted, mut timed_out, mut blocked_secret) = (false, false, false);
+    let (mut auto_answered, mut answered_at, mut same_prompt) = (0usize, 0usize, 0usize);
+    let mut last_prompt = String::new();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -142,6 +191,52 @@ pub fn run_watched(
         if !timed_out && started.elapsed() > timeout {
             timed_out = true;
             kill();
+        }
+        if !interrupted
+            && !timed_out
+            && !blocked_secret
+            && let Some(pty) = writer.as_mut()
+        {
+            let candidate = {
+                let tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+                if tail.total > answered_at && tail.last.elapsed() >= QUIET_BEFORE_ANSWER {
+                    Some((
+                        tail.total,
+                        String::from_utf8_lossy(&tail.pending).into_owned(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((total, text)) = candidate {
+                match autoprompt::classify(&text) {
+                    Some(Action::BlockSecret) => {
+                        blocked_secret = true;
+                        kill();
+                    }
+                    Some(Action::Reply(reply)) => {
+                        let line = autoprompt::last_line(&text).unwrap_or_default();
+                        if line == last_prompt {
+                            same_prompt += 1;
+                        } else {
+                            last_prompt = line;
+                            same_prompt = 1;
+                        }
+                        if auto_answered < MAX_AUTO_ANSWERS && same_prompt <= MAX_SAME_PROMPT {
+                            let _ = pty.write_all(reply.as_bytes()).and_then(|()| pty.flush());
+                            auto_answered += 1;
+                            let mut tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+                            if tail.total == total {
+                                tail.pending.clear();
+                            }
+                        }
+                        answered_at = total;
+                    }
+                    None => {
+                        answered_at = total;
+                    }
+                }
+            }
         }
         if reported.elapsed() >= REPORT {
             reported = Instant::now();
@@ -155,6 +250,7 @@ pub fn run_watched(
         }
         thread::sleep(Duration::from_millis(50));
     };
+    drop(writer);
     let quiet = tail
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -173,6 +269,8 @@ pub fn run_watched(
         output: process::text(&tail.bytes, tail.cut),
         interrupted,
         timed_out,
+        blocked_secret,
+        auto_answered,
         quiet,
     })
 }
