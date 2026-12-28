@@ -2,6 +2,7 @@
 //! the context is and how much of the day's quota is used. gemini-cli takes no
 //! status line of anyone else's, so its output is followed on a screen of our
 //! own and its footer is drawn again after each frame.
+use crate::relay::Watch;
 use crate::settings::{self, save};
 use crate::thinking::Outcome;
 use serde_json::{Map, Value, json};
@@ -45,6 +46,8 @@ struct Footer {
     reset: Option<String>,
     /// Seconds the current turn has been quiet past the stall threshold.
     stalled: Option<u64>,
+    /// Seconds the current turn has been quietly thinking before stalling.
+    thinking_secs: Option<u64>,
 }
 
 /// How the lines look and what they say beyond gemini-cli's footer.
@@ -57,6 +60,8 @@ pub struct Look {
     pub resets: Option<PathBuf>,
     /// Shared stall counter (seconds quiet, 0 when not stalled).
     pub stall: Option<Arc<AtomicU64>>,
+    /// Shared watchdog state for screen progress and thinking indicators.
+    pub watch: Option<Arc<Watch>>,
 }
 
 /// When a quota resets, as learned from a line of gemini-cli's screen.
@@ -391,6 +396,9 @@ fn render(footer: &Footer, limit: usize, colour: bool) -> [String; 2] {
             let style = if secs >= 180 { FULL } else { HIGH };
             meters.push((MUTED, " │ ".to_string()));
             meters.push((style, format!("stalled {secs}s (Esc)")));
+        } else if let Some(secs) = footer.thinking_secs {
+            meters.push((MUTED, " │ ".to_string()));
+            meters.push((MUTED, format!("thinking {secs}s")));
         }
         if length(&meters) <= limit {
             break;
@@ -445,7 +453,13 @@ fn paint(screen: &vt100::Screen, look: &Look, resets: &BTreeMap<String, Reset>) 
     footer.stalled = look
         .stall
         .as_ref()
+        .or_else(|| look.watch.as_ref().map(|w| &w.stalled))
         .map(|s| s.load(Ordering::Relaxed))
+        .filter(|&s| s > 0);
+    footer.thinking_secs = look
+        .watch
+        .as_ref()
+        .map(|w| w.thinking_secs.load(Ordering::Relaxed))
         .filter(|&s| s > 0);
     let (rows, columns) = (screen.size().0.get(), screen.size().1.get());
     let [first, second] = render(&footer, usize::from(columns).saturating_sub(1), look.colour);
@@ -507,6 +521,74 @@ fn size(rows: u16, columns: u16) -> (NonZeroU16, NonZeroU16) {
     (one(rows), one(columns))
 }
 
+/// Whether `ch` is a spinner glyph used by CLI progress indicators.
+fn is_spinner(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{2800}'..='\u{28ff}' | '◐' | '◓' | '◑' | '◒' | '◴' | '◷' | '◶' | '◵'
+    )
+}
+
+/// Normalizes a visible screen row for progress hashing, stripping volatile
+/// spinner glyphs and `(esc to cancel, 42s)` elapsed-time suffixes. Returns
+/// `(normalized_text, is_thinking_line)`.
+fn normalize_row(raw: &str) -> (String, bool) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (String::new(), false);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_esc_cancel = lower.contains("esc to cancel");
+    let first = trimmed.chars().next();
+    let spinner_prefix = first.is_some_and(is_spinner);
+    let thinking_word =
+        lower.contains("thinking") || lower.contains("reasoning") || lower.contains("waiting for");
+    let is_thinking = has_esc_cancel || (spinner_prefix && thinking_word);
+    if !is_thinking && !spinner_prefix {
+        return (trimmed.to_string(), false);
+    }
+    let mut text = trimmed;
+    if let Some(ch) = text.chars().next()
+        && is_spinner(ch)
+    {
+        text = text[ch.len_utf8()..].trim_start();
+    }
+    if let Some(at) = text.to_ascii_lowercase().find("(esc to cancel") {
+        text = text[..at].trim_end();
+    }
+    (text.to_string(), is_thinking)
+}
+
+/// Computes a content hash of the non-footer screen area (ignoring volatile
+/// spinner animations and elapsed-time counters) and whether a thinking
+/// indicator is currently visible.
+fn screen_snapshot(screen: &vt100::Screen) -> (u64, bool) {
+    let (rows, cols) = (screen.size().0.get(), screen.size().1.get());
+    let body_rows = find(screen)
+        .map(|(row, _)| row)
+        .unwrap_or_else(|| rows.saturating_sub(2));
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut thinking = false;
+    let mut row_buf = String::with_capacity(usize::from(cols));
+    for row in 0..body_rows {
+        row_buf.clear();
+        for col in 0..cols {
+            if let Some(cell) = screen.cell(row, col) {
+                row_buf.push_str(cell.contents());
+            }
+        }
+        let (norm, row_thinking) = normalize_row(&row_buf);
+        thinking |= row_thinking;
+        for byte in norm.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    (hash, thinking)
+}
+
 /// Passes gemini-cli's output on, with its footer painted over.
 pub struct Overlay {
     screen: vt100::Parser,
@@ -514,6 +596,8 @@ pub struct Overlay {
     look: Look,
     resets: BTreeMap<String, Reset>,
     last_stalled: u64,
+    last_thinking_secs: u64,
+    last_screen_hash: Option<u64>,
 }
 
 impl Overlay {
@@ -527,12 +611,43 @@ impl Overlay {
             resets: look.resets.as_deref().map(load).unwrap_or_default(),
             look,
             last_stalled: 0,
+            last_thinking_secs: 0,
+            last_screen_hash: None,
         }
     }
 
     pub fn resize(&mut self, rows: u16, columns: u16) {
         let (rows, columns) = size(rows, columns);
         self.screen.screen_mut().set_size(rows, columns);
+    }
+
+    fn current_timers(&self) -> (u64, u64) {
+        let stalled = self
+            .look
+            .stall
+            .as_ref()
+            .or_else(|| self.look.watch.as_ref().map(|w| &w.stalled))
+            .map_or(0, |s| s.load(Ordering::Relaxed));
+        let thinking = self
+            .look
+            .watch
+            .as_ref()
+            .map_or(0, |w| w.thinking_secs.load(Ordering::Relaxed));
+        (stalled, thinking)
+    }
+
+    fn observe_screen(&mut self) {
+        let Some(watch) = &self.look.watch else {
+            return;
+        };
+        let (hash, thinking) = screen_snapshot(self.screen.screen());
+        watch.thinking.store(thinking, Ordering::Relaxed);
+        if let Some(prev) = self.last_screen_hash
+            && prev != hash
+        {
+            watch.screen_progress.fetch_add(1, Ordering::Relaxed);
+        }
+        self.last_screen_hash = Some(hash);
     }
 
     /// What the terminal is to get for `chunk`. Each frame is painted over just
@@ -553,11 +668,8 @@ impl Overlay {
             self.screen.process(&rest[..at]);
             out.extend_from_slice(&rest[..at]);
             self.learn();
-            self.last_stalled = self
-                .look
-                .stall
-                .as_ref()
-                .map_or(0, |s| s.load(Ordering::Relaxed));
+            self.observe_screen();
+            (self.last_stalled, self.last_thinking_secs) = self.current_timers();
             out.extend(paint(self.screen.screen(), &self.look, &self.resets).unwrap_or_default());
             self.screen.process(&rest[at..at + end]);
             out.extend_from_slice(&rest[at..at + end]);
@@ -565,6 +677,7 @@ impl Overlay {
         }
         let (now, later) = rest.split_at(rest.len() - begun(rest));
         self.screen.process(now);
+        self.observe_screen();
         out.extend_from_slice(now);
         self.held = later.to_vec();
         out
@@ -590,20 +703,19 @@ impl Overlay {
     pub fn flush(&mut self) -> Vec<u8> {
         let held = std::mem::take(&mut self.held);
         self.screen.process(&held);
+        self.observe_screen();
         held
     }
 
-    /// Repaints the footer when the stall timer changes while gemini-cli is quiet.
+    /// Repaints the footer when the stall or thinking timer changes while
+    /// gemini-cli is quiet.
     pub fn tick(&mut self) -> Vec<u8> {
-        let stalled = self
-            .look
-            .stall
-            .as_ref()
-            .map_or(0, |s| s.load(Ordering::Relaxed));
-        if stalled == self.last_stalled {
+        let (stalled, thinking) = self.current_timers();
+        if stalled == self.last_stalled && thinking == self.last_thinking_secs {
             return Vec::new();
         }
         self.last_stalled = stalled;
+        self.last_thinking_secs = thinking;
         paint(self.screen.screen(), &self.look, &self.resets).unwrap_or_default()
     }
 }

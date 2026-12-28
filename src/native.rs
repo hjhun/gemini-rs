@@ -202,6 +202,9 @@ impl Host {
     pub fn set_stall_timeout(&mut self, timeout: Option<Duration>) {
         self.0.stall_timeout = timeout;
     }
+    pub fn set_stall_retries(&mut self, retries: u32) {
+        self.0.stall_retries = retries;
+    }
 }
 
 fn data_home() -> PathBuf {
@@ -594,6 +597,7 @@ pub fn run(
     host.0.instructions = setup.rules;
     host.0.hosted = true;
     host.0.turn.journal = Some(state::dir());
+    host.0.stall_log = Some(state::dir().join("stalls.log"));
     if setup.delegate {
         let helpers = Setup {
             delegate: false,
@@ -666,6 +670,7 @@ pub fn run(
             )),
             resets: Some(state::dir().join("resets.json")),
             stall: Some(Arc::clone(&watch.stalled)),
+            watch: Some(Arc::clone(&watch)),
         });
         match Relay::start(look, Some(Arc::clone(&watch))) {
             Ok((ends, relay)) => {

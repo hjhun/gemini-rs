@@ -53,6 +53,13 @@
   전환을 알려 주지 않으므로, **`-y`로 시작한 뒤 Ctrl-Y로 yolo를 꺼도 읽기와 쉘 자동
   응답은 계속 적용됩니다.** `Ctrl-Y`로 켠 경우에는 `read_outside`를 거칩니다. `-p`와
   `--classic`에서는 `/auto`와 같습니다.
+- **정체 감지(stall watchdog):** thinking 중 응답이 멈추면 상태줄에 `thinking Ns`
+  → 90초 후 `stalled Ns (Esc)`를 표시하고, 기본 120초(`--stall-timeout`, `0`으로
+  끄기)를 넘으면 `Esc`를 자동 주입해 취소합니다(10초 내 미취소 시 1회 재전송).
+  취소 후 기본 1회(`--stall-retries`, `0`으로 끄기) 이어서 진행 프롬프트를 자동
+  전송하며, 정체·복구 이력은 `~/.local/state/gemini-rs/stalls.log`에 남깁니다.
+  스피너만 도는 화면은 정체로 판별하고, 실제 출력/thought 요약 변화나 키 입력 시
+  타이머를 리셋합니다.
 - 입력은 gemini-rs를 거쳐 gemini에 전달됩니다([한글 입력](#한글-입력)).
 - `-c`, `--resume`, `--model`, `--plan`, `--on-edit`도 이 화면에 적용됩니다.
   `/review [중점]`는 [검토](#되돌리기와-리뷰)를 시키며, `/parallel`은 `--classic`에만

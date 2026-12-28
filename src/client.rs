@@ -15,8 +15,8 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -36,6 +36,15 @@ const DIAGNOSE_TIME: Duration = Duration::from_secs(60);
 /// call after ten minutes and there is nowhere to ask it to wait longer.
 const SESSION_CALL: Duration = Duration::from_secs(570);
 const QUIET: Duration = Duration::from_secs(90);
+/// Quiet thinking time before showing `thinking Ns` in the footer.
+const THINKING_SHOW: Duration = Duration::from_secs(30);
+/// Time to wait after the first Esc before sending a second Esc.
+const CANCEL_ESCALATE: Duration = Duration::from_secs(10);
+/// Brief pause after cancellation before injecting an automatic retry prompt.
+const RETRY_SETTLE: Duration = Duration::from_millis(500);
+/// Prompt sent after a stalled thinking turn is cancelled automatically.
+const STALL_RETRY_PROMPT: &str = "The previous response stalled while thinking and was cancelled. \
+    Continue from where you left off.";
 /// How often the same call may be refused or fail in one turn.
 const REPEATS: u32 = 3;
 
@@ -225,8 +234,18 @@ pub struct Client<T, U> {
     pub ledger: Ledger,
     /// Silence during a turn that is worth telling the user about.
     pub quiet: Duration,
+    /// Quiet thinking time before showing `thinking Ns` in the footer.
+    pub thinking_show: Duration,
     /// Optional silence limit after which the watchdog cancels the turn.
     pub stall_timeout: Option<Duration>,
+    /// Maximum automatic retries after a stall cancellation (0 = cancel only).
+    pub stall_retries: u32,
+    /// Wait before sending a second Esc if cancellation has not completed.
+    pub cancel_escalate: Duration,
+    /// Brief settle delay after cancellation before injecting a retry prompt.
+    pub retry_settle: Duration,
+    /// Optional path to append stall/recovery diagnostic events (JSONL).
+    pub stall_log: Option<PathBuf>,
     /// Shared signals with the PTY relay and statusline in native mode.
     pub watch: Option<Arc<Watch>>,
     /// When the current hosted turn last showed activity.
@@ -235,8 +254,20 @@ pub struct Client<T, U> {
     turn_transcript_len: u64,
     /// Keystroke count last seen from the PTY relay.
     last_keystrokes: u64,
+    /// Screen progress counter last seen from the statusline overlay.
+    last_screen_progress: u64,
+    /// When the first Esc was injected for the current stall.
+    stall_cancel_sent_at: Option<Instant>,
+    /// Whether a second Esc has already been sent for the current stall.
+    stall_escalated: bool,
+    /// Automatic retries already used for the current user turn.
+    stall_retries_used: u32,
+    /// When a stall-cancelled turn finished cancelling and awaits retry injection.
+    pending_retry_at: Option<Instant>,
     /// Number of times the watchdog requested a stall cancel.
     stall_cancels: u32,
+    /// Number of automatic stall retries injected.
+    stall_retries_sent: u32,
     /// The call that keeps being refused or failing, and how many times.
     stuck: (String, u32),
     /// The tool call the agent last announced and has not finished.
@@ -280,12 +311,23 @@ impl<T: Transport, U: Ui> Client<T, U> {
             seen: Seen::default(),
             ledger: Ledger::default(),
             quiet: QUIET,
+            thinking_show: THINKING_SHOW,
             stall_timeout: None,
+            stall_retries: 0,
+            cancel_escalate: CANCEL_ESCALATE,
+            retry_settle: RETRY_SETTLE,
+            stall_log: None,
             watch: None,
             turn_quiet: None,
             turn_transcript_len: 0,
             last_keystrokes: 0,
+            last_screen_progress: 0,
+            stall_cancel_sent_at: None,
+            stall_escalated: false,
+            stall_retries_used: 0,
+            pending_retry_at: None,
             stall_cancels: 0,
+            stall_retries_sent: 0,
             stuck: (String::new(), 0),
             running: String::new(),
             exit_grace: EXIT_GRACE,
@@ -302,8 +344,50 @@ impl<T: Transport, U: Ui> Client<T, U> {
         self.stall_cancels
     }
 
+    pub fn stall_retries_sent(&self) -> u32 {
+        self.stall_retries_sent
+    }
+
+    fn log_stall(&self, event: &str, elapsed_s: u64, thinking: bool) {
+        let Some(path) = self.stall_log.as_deref() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let entry = json!({
+            "ts": ts,
+            "event": event,
+            "elapsed_s": elapsed_s,
+            "thinking": thinking,
+            "cancels": self.stall_cancels,
+            "retries_used": self.stall_retries_used,
+            "workspace": self.workspace.display().to_string(),
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{entry}");
+        }
+    }
+
+    fn clear_watch_timers(&self) {
+        if let Some(watch) = &self.watch {
+            watch.stalled.store(0, Ordering::Relaxed);
+            watch.thinking_secs.store(0, Ordering::Relaxed);
+        }
+    }
+
     fn begin_turn_watch(&mut self) {
         self.turn_quiet = Some(Instant::now());
+        self.stall_cancel_sent_at = None;
+        self.stall_escalated = false;
         self.turn_transcript_len = self
             .turn
             .transcript
@@ -314,19 +398,40 @@ impl<T: Transport, U: Ui> Client<T, U> {
             .watch
             .as_ref()
             .map_or(0, |w| w.keystrokes.load(Ordering::Relaxed));
-        if let Some(watch) = &self.watch {
-            watch.stalled.store(0, Ordering::Relaxed);
-        }
+        self.last_screen_progress = self
+            .watch
+            .as_ref()
+            .map_or(0, |w| w.screen_progress.load(Ordering::Relaxed));
+        self.clear_watch_timers();
     }
 
     fn end_turn_watch(&mut self) {
         self.turn_quiet = None;
-        if let Some(watch) = &self.watch {
-            watch.stalled.store(0, Ordering::Relaxed);
-        }
+        self.stall_cancel_sent_at = None;
+        self.stall_escalated = false;
+        self.clear_watch_timers();
     }
 
     fn poll_turn_watch(&mut self) {
+        if let Some(at) = self.pending_retry_at {
+            if let Some(watch) = &self.watch {
+                let keys = watch.keystrokes.load(Ordering::Relaxed);
+                if keys != self.last_keystrokes {
+                    self.last_keystrokes = keys;
+                    self.pending_retry_at = None;
+                } else if at.elapsed() >= self.retry_settle {
+                    self.pending_retry_at = None;
+                    let payload = format!("{STALL_RETRY_PROMPT}\r").into_bytes();
+                    *watch.inject.lock().unwrap_or_else(PoisonError::into_inner) = Some(payload);
+                    self.stall_retries_used += 1;
+                    self.stall_retries_sent += 1;
+                    let thinking = watch.thinking.load(Ordering::Relaxed);
+                    self.log_stall("auto_retry", 0, thinking);
+                }
+            } else {
+                self.pending_retry_at = None;
+            }
+        }
         let Some(since) = self.turn_quiet else {
             return;
         };
@@ -335,7 +440,18 @@ impl<T: Transport, U: Ui> Client<T, U> {
             if keys != self.last_keystrokes {
                 self.last_keystrokes = keys;
                 self.turn_quiet = Some(Instant::now());
-                watch.stalled.store(0, Ordering::Relaxed);
+                self.stall_cancel_sent_at = None;
+                self.stall_escalated = false;
+                self.clear_watch_timers();
+                return;
+            }
+            let progress = watch.screen_progress.load(Ordering::Relaxed);
+            if progress != self.last_screen_progress {
+                self.last_screen_progress = progress;
+                self.turn_quiet = Some(Instant::now());
+                self.stall_cancel_sent_at = None;
+                self.stall_escalated = false;
+                self.clear_watch_timers();
                 return;
             }
         }
@@ -347,29 +463,59 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 let prev = self.turn_transcript_len;
                 self.turn_transcript_len = len;
                 if turns::cancelled(path, prev) {
+                    let was_stall = self.stall_cancel_sent_at.is_some();
+                    let thinking = self
+                        .watch
+                        .as_ref()
+                        .is_some_and(|w| w.thinking.load(Ordering::Relaxed));
                     self.end_turn_watch();
+                    if was_stall {
+                        self.log_stall("cancelled", since.elapsed().as_secs(), thinking);
+                        if self.stall_retries_used < self.stall_retries {
+                            self.pending_retry_at = Some(Instant::now());
+                        }
+                    }
                     return;
                 }
                 self.turn_quiet = Some(Instant::now());
-                if let Some(watch) = &self.watch {
-                    watch.stalled.store(0, Ordering::Relaxed);
-                }
+                self.stall_cancel_sent_at = None;
+                self.stall_escalated = false;
+                self.clear_watch_timers();
                 return;
             }
         }
         let elapsed = since.elapsed();
         if let Some(watch) = &self.watch {
-            let shown = if elapsed >= self.quiet {
-                elapsed.as_secs().max(1)
+            let thinking = watch.thinking.load(Ordering::Relaxed);
+            if let Some(sent_at) = self.stall_cancel_sent_at {
+                if !self.stall_escalated && sent_at.elapsed() >= self.cancel_escalate {
+                    watch.cancel.store(true, Ordering::SeqCst);
+                    self.stall_escalated = true;
+                    self.stall_cancels += 1;
+                    self.log_stall("escalate_esc", elapsed.as_secs(), thinking);
+                }
+                return;
+            }
+            if elapsed >= self.quiet {
+                watch
+                    .stalled
+                    .store(elapsed.as_secs().max(1), Ordering::Relaxed);
+                watch.thinking_secs.store(0, Ordering::Relaxed);
+            } else if thinking && elapsed >= self.thinking_show {
+                watch
+                    .thinking_secs
+                    .store(elapsed.as_secs().max(1), Ordering::Relaxed);
+                watch.stalled.store(0, Ordering::Relaxed);
             } else {
-                0
-            };
-            watch.stalled.store(shown, Ordering::Relaxed);
+                self.clear_watch_timers();
+            }
             if self.stall_timeout.is_some_and(|limit| elapsed >= limit) {
                 watch.cancel.store(true, Ordering::SeqCst);
                 self.stall_cancels += 1;
-                self.turn_quiet = Some(Instant::now());
-                watch.stalled.store(0, Ordering::Relaxed);
+                self.stall_cancel_sent_at = Some(Instant::now());
+                self.stall_escalated = false;
+                self.clear_watch_timers();
+                self.log_stall("cancel_esc", elapsed.as_secs(), thinking);
             }
         }
     }
@@ -526,7 +672,21 @@ impl<T: Transport, U: Ui> Client<T, U> {
                 if result["decision"] == "deny" {
                     self.begin_turn_watch();
                 } else {
+                    let was_stall = self.stall_cancel_sent_at.is_some();
+                    let reply = input["prompt_response"].as_str().unwrap_or("").trim();
+                    let empty = reply.is_empty() || reply == NO_REPLY;
+                    let elapsed_s = self.turn_quiet.map_or(0, |t| t.elapsed().as_secs());
+                    let thinking = self
+                        .watch
+                        .as_ref()
+                        .is_some_and(|w| w.thinking.load(Ordering::Relaxed));
                     self.end_turn_watch();
+                    if was_stall && empty {
+                        self.log_stall("cancelled", elapsed_s, thinking);
+                        if self.stall_retries_used < self.stall_retries {
+                            self.pending_retry_at = Some(Instant::now());
+                        }
+                    }
                 }
                 result
             }
@@ -570,6 +730,12 @@ impl<T: Transport, U: Ui> Client<T, U> {
             self.begin_turn_watch();
             return json!({});
         }
+        if prompt.starts_with(STALL_RETRY_PROMPT) {
+            self.begin_turn_watch();
+            return json!({});
+        }
+        self.stall_retries_used = 0;
+        self.pending_retry_at = None;
         self.turn.retried = false;
         self.turn.used = false;
         self.turn.nudged = false;
@@ -1615,5 +1781,173 @@ mod tests {
             "expected session/cancel in {:?}",
             client.transport.sent
         );
+    }
+
+    #[test]
+    fn turn_watchdog_escalates_esc_retries_once_and_logs() {
+        use std::io::Write;
+
+        let dir =
+            std::env::temp_dir().join(format!("gemini-rs-watch-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("transcript.jsonl");
+        let log_path = dir.join("stalls.log");
+        std::fs::write(&transcript, "{\"type\":\"user\",\"content\":\"go\"}\n").unwrap();
+
+        let watch = Arc::new(Watch::default());
+        watch.thinking.store(true, Ordering::Relaxed);
+        let mut client = Client::new(DummyTransport, DummyUi, dir.clone());
+        client.hosted = true;
+        client.watch = Some(Arc::clone(&watch));
+        client.thinking_show = Duration::from_millis(15);
+        client.quiet = Duration::from_millis(30);
+        client.stall_timeout = Some(Duration::from_millis(50));
+        client.cancel_escalate = Duration::from_millis(35);
+        client.retry_settle = Duration::from_millis(25);
+        client.stall_retries = 1;
+        client.stall_log = Some(log_path.clone());
+
+        client.hook(&json!({
+            "hook_event_name": "BeforeAgent",
+            "prompt": "go",
+            "transcript_path": transcript.to_str().unwrap(),
+        }));
+
+        // Thinking indicator appears before stall threshold.
+        std::thread::sleep(Duration::from_millis(20));
+        client.poll_turn_watch();
+        assert!(watch.thinking_secs.load(Ordering::Relaxed) >= 1);
+
+        // Screen progress resets quiet timer.
+        watch.screen_progress.fetch_add(1, Ordering::Relaxed);
+        client.poll_turn_watch();
+        assert_eq!(watch.thinking_secs.load(Ordering::Relaxed), 0);
+
+        // Exceed stall_timeout -> 1st Esc.
+        std::thread::sleep(Duration::from_millis(60));
+        client.poll_turn_watch();
+        assert!(watch.cancel.swap(false, Ordering::SeqCst));
+        assert_eq!(client.stall_cancels(), 1);
+
+        // Still not cancelled after cancel_escalate -> 2nd Esc once.
+        std::thread::sleep(Duration::from_millis(45));
+        client.poll_turn_watch();
+        assert!(watch.cancel.swap(false, Ordering::SeqCst));
+        assert_eq!(client.stall_cancels(), 2);
+
+        // No 3rd Esc on further polls.
+        std::thread::sleep(Duration::from_millis(45));
+        client.poll_turn_watch();
+        assert!(!watch.cancel.load(Ordering::SeqCst));
+        assert_eq!(client.stall_cancels(), 2);
+
+        // Cancellation recorded -> retry scheduled and injected after retry_settle.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"info\",\"content\":\"Request cancelled.\"}}"
+            )
+            .unwrap();
+        }
+        client.poll_turn_watch();
+        assert!(
+            watch
+                .inject
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        std::thread::sleep(Duration::from_millis(35));
+        client.poll_turn_watch();
+        let injected = watch
+            .inject
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .expect("expected auto-retry prompt");
+        let injected = String::from_utf8(injected).unwrap();
+        assert!(injected.starts_with(STALL_RETRY_PROMPT), "{injected}");
+        assert!(injected.ends_with('\r'), "{injected:?}");
+        assert_eq!(client.stall_retries_sent(), 1);
+
+        // Second stall on the retried turn does NOT inject another retry (cap = 1).
+        client.hook(&json!({
+            "hook_event_name": "BeforeAgent",
+            "prompt": STALL_RETRY_PROMPT,
+            "transcript_path": transcript.to_str().unwrap(),
+        }));
+        std::thread::sleep(Duration::from_millis(60));
+        client.poll_turn_watch();
+        assert!(watch.cancel.swap(false, Ordering::SeqCst));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"info\",\"content\":\"Request cancelled.\"}}"
+            )
+            .unwrap();
+        }
+        client.poll_turn_watch();
+        std::thread::sleep(Duration::from_millis(35));
+        client.poll_turn_watch();
+        assert!(
+            watch
+                .inject
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        assert_eq!(client.stall_retries_sent(), 1);
+
+        // Diagnostic log recorded all lifecycle events.
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        for event in ["cancel_esc", "escalate_esc", "cancelled", "auto_retry"] {
+            assert!(log.contains(event), "missing {event} in {log}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_watchdog_cancels_pending_retry_when_user_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "gemini-rs-watch-user-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let watch = Arc::new(Watch::default());
+        let mut client = Client::new(DummyTransport, DummyUi, dir.clone());
+        client.hosted = true;
+        client.watch = Some(Arc::clone(&watch));
+        client.stall_timeout = Some(Duration::from_millis(30));
+        client.retry_settle = Duration::from_millis(40);
+        client.stall_retries = 1;
+
+        client.hook(&json!({"hook_event_name": "BeforeAgent", "prompt": "hi"}));
+        std::thread::sleep(Duration::from_millis(40));
+        client.poll_turn_watch();
+        assert!(watch.cancel.swap(false, Ordering::SeqCst));
+
+        // Empty AfterAgent schedules a retry, but a user keystroke cancels it.
+        client.hook(&json!({"hook_event_name": "AfterAgent", "prompt_response": ""}));
+        watch.keystrokes.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(50));
+        client.poll_turn_watch();
+        assert!(
+            watch
+                .inject
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+        assert_eq!(client.stall_retries_sent(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -285,3 +285,50 @@ fn stalled_turn_is_shown_and_repainted_on_tick() {
     assert!(!cleared.is_empty());
     assert!(!String::from_utf8_lossy(&cleared).contains("stalled"));
 }
+
+#[test]
+fn spinner_only_redraws_do_not_advance_screen_progress_and_show_thinking() {
+    use gemini_rs::relay::Watch;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let watch = Arc::new(Watch::default());
+    let look = Look {
+        stall: Some(Arc::clone(&watch.stalled)),
+        watch: Some(Arc::clone(&watch)),
+        ..Look::default()
+    };
+    let mut overlay = Overlay::new(20, 110, look);
+
+    let frame = |status: &str| {
+        format!(
+            "\x1b[2J\x1b[H{status}\n{}\x1b[?2026l",
+            usual("34% used", Some("88% left"))
+        )
+    };
+
+    overlay.pass(frame("⠋ Thinking... (esc to cancel, 12s)").as_bytes());
+    assert!(watch.thinking.load(Ordering::Relaxed));
+    let baseline = watch.screen_progress.load(Ordering::Relaxed);
+
+    // Spinner glyph and elapsed seconds change, but normalized text is unchanged.
+    overlay.pass(frame("⠙ Thinking... (esc to cancel, 13s)").as_bytes());
+    assert_eq!(watch.screen_progress.load(Ordering::Relaxed), baseline);
+
+    // Real thought summary / content change advances screen_progress.
+    overlay.pass(frame("⠹ Analyzing src/client.rs (esc to cancel, 14s)").as_bytes());
+    assert!(watch.screen_progress.load(Ordering::Relaxed) > baseline);
+
+    // Footer shows `thinking 45s` before stalled takes precedence.
+    watch.thinking_secs.store(45, Ordering::Relaxed);
+    let repainted = overlay.tick();
+    let text = String::from_utf8_lossy(&repainted);
+    assert!(text.contains("thinking 45s"), "{text}");
+    assert!(!text.contains("stalled"), "{text}");
+
+    watch.stalled.store(95, Ordering::Relaxed);
+    let repainted = overlay.tick();
+    let text = String::from_utf8_lossy(&repainted);
+    assert!(text.contains("stalled 95s (Esc)"), "{text}");
+    assert!(!text.contains("thinking 45s"), "{text}");
+}

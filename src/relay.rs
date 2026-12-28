@@ -15,20 +15,28 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 /// Shared stall-watchdog signals between the host loop and the PTY relay.
 #[derive(Debug, Default)]
 pub struct Watch {
-    /// Seconds the current turn has been quiet (0 when not stalled).
+    /// Seconds the current turn has been quiet past the warning threshold (0 when not stalled).
     pub stalled: Arc<AtomicU64>,
+    /// Seconds the current turn has been quietly thinking (0 when not shown).
+    pub thinking_secs: Arc<AtomicU64>,
     /// Incremented on every user keystroke so active input resets the timer.
     pub keystrokes: AtomicU64,
+    /// Incremented when visible non-spinner screen content changes.
+    pub screen_progress: AtomicU64,
+    /// Whether the current screen shows a thinking/waiting indicator.
+    pub thinking: AtomicBool,
     /// Set by the host watchdog to inject Esc into gemini-cli's PTY.
     pub cancel: AtomicBool,
+    /// Optional bytes queued by the host watchdog to inject into gemini-cli's PTY.
+    pub inject: Mutex<Option<Vec<u8>>>,
 }
 
 /// Long enough for gemini-cli to have shown what came before the Enter.
@@ -270,11 +278,18 @@ fn forward(
     let mut keys = Keys::default();
     let mut buffer = [0; 4096];
     while !stop.load(Ordering::SeqCst) {
-        if watch
-            .as_ref()
-            .is_some_and(|w| w.cancel.swap(false, Ordering::SeqCst))
-        {
-            write_all(master, b"\x1b")?;
+        if let Some(w) = &watch {
+            if w.cancel.swap(false, Ordering::SeqCst) {
+                write_all(master, b"\x1b")?;
+            }
+            let queued = w
+                .inject
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(bytes) = queued {
+                write_all(master, &bytes)?;
+            }
         }
         // The shell puts its own modes back while we are stopped.
         // SAFETY: these only ask about our terminal and process group.

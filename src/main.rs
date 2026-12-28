@@ -61,8 +61,11 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
       --verify <cmd>     after a turn that changes something, this must pass
       --retries <n>      fixes to ask for when it fails (default: 3)
       --stall-timeout <s>
-                         cancel a turn automatically after this many quiet
-                         seconds (statusline always warns after 90s; 0 = off)
+                         cancel a stalled turn after this many quiet seconds
+                         (default: 120; 0 = off; footer warns after 90s)
+      --stall-retries <n>
+                         automatic retries after a stall cancel (default: 1;
+                         0 = cancel only)
       --sandbox          run commands under bwrap: only the workspace and /tmp
                          can be written and there is no network; see
                          \"sandbox\" in permissions.json
@@ -110,6 +113,7 @@ struct Options {
     verify: Option<String>,
     retries: u32,
     stall_timeout: Option<Duration>,
+    stall_retries: u32,
     rules: bool,
     subagents: bool,
     parallel: Option<PathBuf>,
@@ -146,7 +150,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         yolo: false,
         verify: None,
         retries: 3,
-        stall_timeout: None,
+        stall_timeout: Some(Duration::from_secs(120)),
+        stall_retries: 1,
         rules: true,
         subagents: true,
         parallel: None,
@@ -184,6 +189,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
                     .map_err(|_| "not a number for --stall-timeout".to_string())?;
                 options.stall_timeout = (secs > 0).then(|| Duration::from_secs(secs));
             }
+            "--stall-retries" => options.stall_retries = number(value()?)?,
             "--no-rules" => options.rules = false,
             "--no-subagents" => options.subagents = false,
             "--install-rules" => {
@@ -271,6 +277,7 @@ fn connect(options: &Options, workspace: &Path, restart: Option<&str>) -> io::Re
     client.check = options.verify.clone();
     client.on_edit = options.on_edit.clone();
     client.stall_timeout = options.stall_timeout;
+    client.stall_retries = options.stall_retries;
     let resume = match restart.or(options.resume.as_deref()) {
         Some(id) => Some(id.to_string()),
         None if options.continue_last => Some(
@@ -766,6 +773,7 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
             host.set_yolo(options.yolo);
             host.set_permissions(permissions);
             host.set_stall_timeout(options.stall_timeout);
+            host.set_stall_retries(options.stall_retries);
         },
     )
 }
