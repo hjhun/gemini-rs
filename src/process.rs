@@ -181,6 +181,129 @@ impl Drop for Tracked {
     }
 }
 
+/// Tells gemini-cli to skip the native OS keyring and use file storage.
+pub const FORCE_FILE_STORAGE: &str = "GEMINI_FORCE_FILE_STORAGE";
+
+/// Whether gemini-cli should be told to use file storage instead of the OS
+/// keyring. Over SSH (no DISPLAY / WAYLAND_DISPLAY) with a locked GNOME
+/// keyring, keytar's libsecret probe blocks a libuv worker thread forever so
+/// Node hangs on exit. Respects an explicit `GEMINI_FORCE_FILE_STORAGE` value
+/// and preserves graphical sessions or manually unlocked keyrings.
+pub fn needs_file_storage() -> bool {
+    needs_file_storage_with(
+        std::env::var_os(FORCE_FILE_STORAGE).is_some(),
+        has_display(),
+        keyring_is_unlocked,
+    )
+}
+
+fn has_display() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .into_iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
+fn needs_file_storage_with(
+    already_set: bool,
+    graphical: bool,
+    unlocked: impl FnOnce() -> Option<bool>,
+) -> bool {
+    if already_set || graphical {
+        return false;
+    }
+    !matches!(unlocked(), Some(true))
+}
+
+/// Parses `busctl get-property ... Locked` (`b true`/`b false`) or `gdbus`
+/// (`(<true>,)`/`(<false>,)`) output into whether the collection is locked.
+fn parse_locked_output(text: &str) -> Option<bool> {
+    let trimmed = text.trim();
+    if trimmed == "b false" || trimmed == "(<false>,)" {
+        Some(false)
+    } else if trimmed == "b true" || trimmed == "(<true>,)" {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Queries Secret Service over D-Bus with a short timeout; returns `Some(true)`
+/// only when the default/login collection is confirmed unlocked.
+fn keyring_is_unlocked() -> Option<bool> {
+    let has_bus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+    if !has_bus {
+        return None;
+    }
+    let paths = [
+        "/org/freedesktop/secrets/aliases/default",
+        "/org/freedesktop/secrets/collection/login",
+    ];
+    for path in paths {
+        if let Some(locked) = query_dbus_locked(
+            "busctl",
+            &[
+                "--user",
+                "--timeout=300ms",
+                "get-property",
+                "org.freedesktop.secrets",
+                path,
+                "org.freedesktop.Secret.Collection",
+                "Locked",
+            ],
+        ) {
+            return Some(!locked);
+        }
+        if let Some(locked) = query_dbus_locked(
+            "gdbus",
+            &[
+                "call",
+                "--session",
+                "--timeout",
+                "1",
+                "--dest",
+                "org.freedesktop.secrets",
+                "--object-path",
+                path,
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.freedesktop.Secret.Collection",
+                "Locked",
+            ],
+        ) {
+            return Some(!locked);
+        }
+    }
+    None
+}
+
+fn query_dbus_locked(program: &str, args: &[&str]) -> Option<bool> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(350);
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = child.wait_with_output().ok()?;
+                return parse_locked_output(&String::from_utf8_lossy(&out.stdout));
+            }
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
 /// An agent running as a child process, spoken to over its stdio. It has its
 /// own process group so that Ctrl-C reaches only gemini-rs.
 pub struct AgentProcess {
@@ -202,7 +325,8 @@ impl AgentProcess {
         args: &[String],
         env: &[(String, String)],
     ) -> io::Result<Self> {
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg("--acp")
             .args(args)
             .envs(env.iter().map(|(name, value)| (name, value)))
@@ -214,7 +338,11 @@ impl AgentProcess {
             } else {
                 Stdio::null()
             })
-            .process_group(0)
+            .process_group(0);
+        if needs_file_storage() && !env.iter().any(|(name, _)| name == FORCE_FILE_STORAGE) {
+            command.env(FORCE_FILE_STORAGE, "true");
+        }
+        let mut child = command
             .spawn()
             .map_err(|e| io::Error::new(e.kind(), format!("cannot run {program}: {e}")))?;
         let tracked = Tracked::new(child.id());
@@ -278,5 +406,28 @@ impl Drop for AgentProcess {
         // Whatever is left of the group goes now.
         signal_group(group, libc::SIGKILL);
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_file_storage_respects_override_display_and_unlocked_keyring() {
+        assert!(!needs_file_storage_with(true, false, || Some(false)));
+        assert!(!needs_file_storage_with(false, true, || Some(false)));
+        assert!(!needs_file_storage_with(false, false, || Some(true)));
+        assert!(needs_file_storage_with(false, false, || Some(false)));
+        assert!(needs_file_storage_with(false, false, || None));
+    }
+
+    #[test]
+    fn parses_busctl_and_gdbus_locked_property_outputs() {
+        assert_eq!(parse_locked_output("b false\n"), Some(false));
+        assert_eq!(parse_locked_output("b true\n"), Some(true));
+        assert_eq!(parse_locked_output("(<false>,)\n"), Some(false));
+        assert_eq!(parse_locked_output("(<true>,)\n"), Some(true));
+        assert_eq!(parse_locked_output("error"), None);
     }
 }

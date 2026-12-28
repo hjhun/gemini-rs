@@ -6,6 +6,7 @@ if [ "$1" = extensions ]; then
     link)
         mkdir -p "$HOME/.gemini/extensions/gemini-rs"
         printf '{"source":"%s","type":"link"}' "$3" >"$HOME/.gemini/extensions/gemini-rs/.gemini-extension-install.json"
+        printf '{"store":{"gemini-rs":{"hash":"ok","signature":"ok"}},"signature":"ok"}' >"$HOME/.gemini/extension-integrity.json"
         echo linked >>"$HOME/links"
         ;;
     uninstall) rm -rf "$HOME/.gemini/extensions/gemini-rs" ;;
@@ -15,6 +16,7 @@ fi
 printf '%s\n' "$@" >args
 cat "${GEMINI_SYSTEM_MD:-/dev/null}" >system.md
 printf '%s' "$GEMINI_RS_SOCKET" >socket
+printf '%s' "$GEMINI_FORCE_FILE_STORAGE" >"$HOME/force_file_storage"
 previous=
 for arg in "$@"; do
     [ "$previous" = --policy ] && [ -f "$arg" ] && cat "$arg" >policy.toml

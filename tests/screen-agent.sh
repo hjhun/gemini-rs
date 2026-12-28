@@ -4,6 +4,7 @@
 if [ "$1" = extensions ]; then
     mkdir -p "$HOME/.gemini/extensions/gemini-rs"
     printf '{"source":"%s","type":"link"}' "$3" >"$HOME/.gemini/extensions/gemini-rs/.gemini-extension-install.json"
+    printf '{"store":{"gemini-rs":{"hash":"ok","signature":"ok"}},"signature":"ok"}' >"$HOME/.gemini/extension-integrity.json"
     exit 0
 fi
 [ -t 1 ] && [ -t 2 ] || echo "not a terminal"

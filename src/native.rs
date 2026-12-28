@@ -4,7 +4,7 @@
 use crate::client::{Client, Transport, Ui};
 use crate::mcp::Endpoint;
 use crate::policy::ToolRequest;
-use crate::process::INTERRUPTS;
+use crate::process::{self, INTERRUPTS};
 use crate::relay::Relay;
 use crate::rules;
 use crate::sandbox;
@@ -211,25 +211,55 @@ fn record(home: &Path) -> PathBuf {
         .join(".gemini-extension-install.json")
 }
 
-fn gemini(agent: &str, args: &[&str], directory: &Path) -> io::Result<()> {
-    let out = Command::new(agent)
+fn gemini(
+    agent: &str,
+    args: &[&str],
+    directory: &Path,
+    force_file_storage: bool,
+) -> io::Result<()> {
+    let mut command = Command::new(agent);
+    command
         .args(args)
         .current_dir(directory)
-        .stdin(Stdio::null())
+        .stdin(Stdio::null());
+    if force_file_storage {
+        command.env(process::FORCE_FILE_STORAGE, "true");
+    }
+    let out = command
         .output()
         .map_err(|e| io::Error::new(e.kind(), format!("{agent}: {e}")))?;
     if out.status.success() {
         return Ok(());
     }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let hint = if stderr.to_ascii_lowercase().contains("integrity") {
+        " (extension integrity store mismatch, e.g. keyring vs GEMINI_FORCE_FILE_STORAGE; \
+         unlock the keyring or remove ~/.gemini/extension-integrity.json and re-run)"
+    } else {
+        ""
+    };
     Err(io::Error::other(format!(
-        "{agent} {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr).trim()
+        "{agent} {}: {stderr}{hint}",
+        args.join(" ")
     )))
 }
 
+/// Whether `~/.gemini/extension-integrity.json` has a record for `gemini-rs`.
+/// If the user deleted the integrity store to recover from a key mismatch,
+/// `.gemini-extension-install.json` still exists and `gemini-rs` must re-link.
+fn has_integrity_record(home: &Path) -> bool {
+    let file = home.join(".gemini/extension-integrity.json");
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    parsed["store"][EXTENSION].is_object()
+}
+
 /// Registers the extension with gemini-cli unless it already is.
-fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
+fn ensure_extension(agent: &str, home: &Path, force_file_storage: bool) -> io::Result<()> {
     let directory = data_home().join("gemini-rs/extension");
     std::fs::create_dir_all(&directory)?;
     let manifest = json!({
@@ -290,10 +320,17 @@ fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     if let Some(installed) = &installed {
-        if installed["source"].as_str().map(Path::new) == Some(&directory) {
+        if installed["source"].as_str().map(Path::new) == Some(&directory)
+            && has_integrity_record(home)
+        {
             return Ok(());
         }
-        gemini(agent, &["extensions", "uninstall", EXTENSION], &directory)?;
+        gemini(
+            agent,
+            &["extensions", "uninstall", EXTENSION],
+            &directory,
+            force_file_storage,
+        )?;
     }
     eprintln!(
         "gemini-rs: registering its tools as a gemini extension (once; undo with \
@@ -304,6 +341,7 @@ fn ensure_extension(agent: &str, home: &Path) -> io::Result<()> {
         agent,
         &["extensions", "link", &path, "--consent"],
         &directory,
+        force_file_storage,
     )
 }
 
@@ -312,6 +350,7 @@ pub fn remove_extension(agent: &str) -> io::Result<()> {
         agent,
         &["extensions", "uninstall", EXTENSION],
         Path::new("."),
+        process::needs_file_storage(),
     )
 }
 
@@ -508,6 +547,13 @@ pub fn run(
     configure: impl FnOnce(&mut Host),
 ) -> io::Result<bool> {
     let home = rules::home();
+    let force_file_storage = process::needs_file_storage();
+    if force_file_storage {
+        eprintln!(
+            "gemini-rs: headless or locked keyring; using {}=true",
+            process::FORCE_FILE_STORAGE
+        );
+    }
     let mut own_tools = setup.own_tools;
     if own_tools && let Some(reason) = own_tools_blocked(&home, workspace) {
         if sandbox::enabled() {
@@ -518,7 +564,7 @@ pub fn run(
         eprintln!("gemini-rs: {reason}\ngemini-rs: starting gemini with its own tools only");
         own_tools = false;
     }
-    let endpoint = match ensure_extension(&setup.agent, &home) {
+    let endpoint = match ensure_extension(&setup.agent, &home, force_file_storage) {
         Ok(()) => Some(Endpoint::open()?),
         // Its own commands would run outside the sandbox.
         Err(error) if sandbox::enabled() => return Err(error),
@@ -554,6 +600,9 @@ pub fn run(
 
     let mut command = Command::new(&setup.agent);
     command.current_dir(workspace);
+    if force_file_storage {
+        command.env(process::FORCE_FILE_STORAGE, "true");
+    }
     if let Some(endpoint) = &endpoint {
         command.env(SOCKET, endpoint.socket());
         let mut policy = allowed() + &host.0.permissions.gemini_rules(SERVER);
@@ -626,10 +675,20 @@ pub fn run(
     }
     let listed = host.0.tools.as_ref().is_some_and(|t| t.listed);
     if own_tools && !listed {
-        eprintln!(
-            "gemini-rs: gemini never loaded its tools (extensions or MCP turned off?); \
-             use gemini-rs --gemini-tools"
-        );
+        let file_storage = force_file_storage
+            || std::env::var(process::FORCE_FILE_STORAGE).is_ok_and(|v| v == "true");
+        if file_storage && home.join(".gemini/extension-integrity.json").exists() {
+            eprintln!(
+                "gemini-rs: gemini never loaded its tools (if extension integrity verification \
+                 failed due to keyring vs file storage, unlock the keyring or remove \
+                 ~/.gemini/extension-integrity.json and re-run gemini-rs)"
+            );
+        } else {
+            eprintln!(
+                "gemini-rs: gemini never loaded its tools (extensions or MCP turned off?); \
+                 use gemini-rs --gemini-tools"
+            );
+        }
     }
     if host.0.turn.called && host.0.turn.id == 0 {
         eprintln!("{NO_HOOKS}");

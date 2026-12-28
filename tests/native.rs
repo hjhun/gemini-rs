@@ -311,3 +311,100 @@ fn falls_back_to_gemini_tools_when_folder_is_explicitly_untrusted() {
     assert!(read(&dir, "system.md").is_empty(), "{out}");
     assert!(out.contains("trust"), "{out}");
 }
+
+fn start_with_env(dir: &Path, options: &str, envs: &[(&str, Option<&str>)]) -> String {
+    fs::write(dir.join("ws/calls.jsonl"), "").unwrap();
+    let line = format!(
+        "{BIN} --agent-path {AGENT} --cwd {} {options}",
+        dir.join("ws").display()
+    );
+    let mut cmd = Command::new("timeout");
+    cmd.args(["30", "script", "-qec", &line, "/dev/null"])
+        .env("HOME", dir.join("home"))
+        .env_remove("GEMINI_CLI_HOME")
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .env("XDG_RUNTIME_DIR", dir.join("run"))
+        .stdin(Stdio::null());
+    for (k, v) in envs {
+        match v {
+            Some(val) => {
+                cmd.env(k, val);
+            }
+            None => {
+                cmd.env_remove(k);
+            }
+        }
+    }
+    let out = cmd.output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn sets_force_file_storage_in_headless_session_and_respects_overrides() {
+    let dir = workspace("keyring");
+    // Headless (no DISPLAY/WAYLAND_DISPLAY, no D-Bus) -> sets GEMINI_FORCE_FILE_STORAGE=true.
+    let out = start_with_env(
+        &dir,
+        "",
+        &[
+            ("DISPLAY", None),
+            ("WAYLAND_DISPLAY", None),
+            ("DBUS_SESSION_BUS_ADDRESS", None),
+            ("GEMINI_FORCE_FILE_STORAGE", None),
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("home/force_file_storage")).unwrap_or_default(),
+        "true",
+        "{out}"
+    );
+
+    // Graphical session -> leaves GEMINI_FORCE_FILE_STORAGE unset.
+    let out = start_with_env(
+        &dir,
+        "",
+        &[
+            ("DISPLAY", Some(":0")),
+            ("WAYLAND_DISPLAY", None),
+            ("GEMINI_FORCE_FILE_STORAGE", None),
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("home/force_file_storage")).unwrap_or_default(),
+        "",
+        "{out}"
+    );
+
+    // Explicit user override -> preserved even in headless session.
+    let out = start_with_env(
+        &dir,
+        "",
+        &[
+            ("DISPLAY", None),
+            ("WAYLAND_DISPLAY", None),
+            ("DBUS_SESSION_BUS_ADDRESS", None),
+            ("GEMINI_FORCE_FILE_STORAGE", Some("false")),
+        ],
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("home/force_file_storage")).unwrap_or_default(),
+        "false",
+        "{out}"
+    );
+}
+
+#[test]
+fn relinks_extension_when_integrity_record_is_missing() {
+    let dir = workspace("relink-integrity");
+    start(&dir, "", &[]);
+    let links = fs::read_to_string(dir.join("home/links")).unwrap();
+    assert_eq!(links.lines().count(), 1, "{links}");
+
+    // Simulate user resetting ~/.gemini/extension-integrity.json.
+    fs::remove_file(dir.join("home/.gemini/extension-integrity.json")).unwrap();
+    start(&dir, "", &[]);
+    let links = fs::read_to_string(dir.join("home/links")).unwrap();
+    assert_eq!(links.lines().count(), 2, "{links}");
+}
