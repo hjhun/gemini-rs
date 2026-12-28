@@ -69,6 +69,12 @@ fn spawn<U: Ui>(
 ) -> io::Result<Session<U>> {
     let endpoint = Endpoint::open()?;
     let (mut args, mut env) = (Vec::new(), Vec::new());
+    if std::env::var_os("GEMINI_API_HEADERS_TIMEOUT_MS").is_none() {
+        env.push((
+            "GEMINI_API_HEADERS_TIMEOUT_MS".to_string(),
+            "30000".to_string(),
+        ));
+    }
     let home = rules::home();
     let mut warning = None;
     if setup.own_tools {

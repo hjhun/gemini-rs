@@ -4,6 +4,7 @@ use crate::ledger::{Ledger, only_looks};
 use crate::mcp::{self, Delegate, Endpoint, MAX_TASKS, Progress, SERVER};
 use crate::permissions::{Permissions, Verdict};
 use crate::policy::{Decision, FileDiff, ToolRequest, evaluate, is_protected, relative};
+use crate::relay::Watch;
 use crate::review;
 use crate::snapshot::{self, Snapshot};
 use crate::tools::Job;
@@ -14,6 +15,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -221,6 +223,18 @@ pub struct Client<T, U> {
     pub ledger: Ledger,
     /// Silence during a turn that is worth telling the user about.
     pub quiet: Duration,
+    /// Optional silence limit after which the watchdog cancels the turn.
+    pub stall_timeout: Option<Duration>,
+    /// Shared signals with the PTY relay and statusline in native mode.
+    pub watch: Option<Arc<Watch>>,
+    /// When the current hosted turn last showed activity.
+    turn_quiet: Option<Instant>,
+    /// Transcript byte length last seen during the current hosted turn.
+    turn_transcript_len: u64,
+    /// Keystroke count last seen from the PTY relay.
+    last_keystrokes: u64,
+    /// Number of times the watchdog requested a stall cancel.
+    stall_cancels: u32,
     /// The call that keeps being refused or failing, and how many times.
     stuck: (String, u32),
     /// The tool call the agent last announced and has not finished.
@@ -263,6 +277,12 @@ impl<T: Transport, U: Ui> Client<T, U> {
             seen: Seen::default(),
             ledger: Ledger::default(),
             quiet: QUIET,
+            stall_timeout: None,
+            watch: None,
+            turn_quiet: None,
+            turn_transcript_len: 0,
+            last_keystrokes: 0,
+            stall_cancels: 0,
             stuck: (String::new(), 0),
             running: String::new(),
             exit_grace: EXIT_GRACE,
@@ -273,6 +293,82 @@ impl<T: Transport, U: Ui> Client<T, U> {
 
     pub fn forced_exit(&self) -> bool {
         self.forced_exit
+    }
+
+    pub fn stall_cancels(&self) -> u32 {
+        self.stall_cancels
+    }
+
+    fn begin_turn_watch(&mut self) {
+        self.turn_quiet = Some(Instant::now());
+        self.turn_transcript_len = self
+            .turn
+            .transcript
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map_or(0, |m| m.len());
+        self.last_keystrokes = self
+            .watch
+            .as_ref()
+            .map_or(0, |w| w.keystrokes.load(Ordering::Relaxed));
+        if let Some(watch) = &self.watch {
+            watch.stalled.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn end_turn_watch(&mut self) {
+        self.turn_quiet = None;
+        if let Some(watch) = &self.watch {
+            watch.stalled.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn poll_turn_watch(&mut self) {
+        let Some(since) = self.turn_quiet else {
+            return;
+        };
+        if let Some(watch) = &self.watch {
+            let keys = watch.keystrokes.load(Ordering::Relaxed);
+            if keys != self.last_keystrokes {
+                self.last_keystrokes = keys;
+                self.turn_quiet = Some(Instant::now());
+                watch.stalled.store(0, Ordering::Relaxed);
+                return;
+            }
+        }
+        if let Some(path) = self.turn.transcript.as_deref()
+            && let Ok(meta) = std::fs::metadata(path)
+        {
+            let len = meta.len();
+            if len > self.turn_transcript_len {
+                let prev = self.turn_transcript_len;
+                self.turn_transcript_len = len;
+                if turns::cancelled(path, prev) {
+                    self.end_turn_watch();
+                    return;
+                }
+                self.turn_quiet = Some(Instant::now());
+                if let Some(watch) = &self.watch {
+                    watch.stalled.store(0, Ordering::Relaxed);
+                }
+                return;
+            }
+        }
+        let elapsed = since.elapsed();
+        if let Some(watch) = &self.watch {
+            let shown = if elapsed >= self.quiet {
+                elapsed.as_secs().max(1)
+            } else {
+                0
+            };
+            watch.stalled.store(shown, Ordering::Relaxed);
+            if self.stall_timeout.is_some_and(|limit| elapsed >= limit) {
+                watch.cancel.store(true, Ordering::SeqCst);
+                self.stall_cancels += 1;
+                self.turn_quiet = Some(Instant::now());
+                watch.stalled.store(0, Ordering::Relaxed);
+            }
+        }
     }
 
     fn mcp_servers(&self) -> Value {
@@ -337,7 +433,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
     pub fn host(&mut self, child: &mut Child) -> io::Result<ExitStatus> {
         loop {
             self.serve_tools();
+            self.poll_turn_watch();
             if let Some(status) = child.try_wait()? {
+                self.end_turn_watch();
                 return Ok(status);
             }
             if let Some((since, interrupts)) = self.exiting {
@@ -354,6 +452,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
     /// Runs one of our tools for the model. Returns its result and whether it
     /// failed.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> (String, bool) {
+        self.end_turn_watch();
         self.turn.called = true;
         self.turn.used = true;
         let (transcript, interrupts) = (self.turn.transcript.clone(), self.interrupts);
@@ -373,6 +472,9 @@ impl<T: Transport, U: Ui> Client<T, U> {
             }
             _ => self.run_tool(name, args),
         });
+        if self.hosted {
+            self.begin_turn_watch();
+        }
         // A helper may have edited, whatever it says of itself.
         self.turn.changed |= name == "delegate";
         self.record_turn();
@@ -407,17 +509,26 @@ impl<T: Transport, U: Ui> Client<T, U> {
                     input["prompt_response"] == NO_REPLY && input["stop_hook_active"] != true;
                 if silent && self.turn.used && !self.turn.nudged {
                     self.turn.nudged = true;
+                    self.begin_turn_watch();
                     return json!({"decision": "deny", "reason": format!(
                         "{EMPTY_REPLY} Answer the user, or call the tool you need next.")});
                 }
                 if input["stop_hook_active"] != true
                     && let Some(reason) = self.send_back()
                 {
+                    self.begin_turn_watch();
                     return json!({"decision": "deny", "reason": reason});
                 }
-                self.turn_ends()
+                let result = self.turn_ends();
+                if result["decision"] == "deny" {
+                    self.begin_turn_watch();
+                } else {
+                    self.end_turn_watch();
+                }
+                result
             }
             Some("SessionEnd") => {
+                self.end_turn_watch();
                 if matches!(input["reason"].as_str(), Some("exit" | "prompt_input_exit")) {
                     self.exiting.get_or_insert_with(|| {
                         (Instant::now(), self.interrupts.load(Ordering::SeqCst))
@@ -444,13 +555,16 @@ impl<T: Transport, U: Ui> Client<T, U> {
         }
         // So does our asking for the missing reply.
         if self.turn.nudged && prompt.starts_with(EMPTY_REPLY) {
+            self.begin_turn_watch();
             return json!({});
         }
         if self.turn.gated && prompt.starts_with(UNVERIFIED) {
+            self.begin_turn_watch();
             return json!({});
         }
         // Our own request for a fix carries on the same turn.
         if self.turn.retried && prompt.starts_with(CHECK_FAILED) {
+            self.begin_turn_watch();
             return json!({});
         }
         self.turn.retried = false;
@@ -493,6 +607,7 @@ impl<T: Transport, U: Ui> Client<T, U> {
                  `gemini-rs --gemini-tools`"
             );
         }
+        self.begin_turn_watch();
         response
     }
 
@@ -998,16 +1113,32 @@ impl<T: Transport, U: Ui> Client<T, U> {
             .send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         let deadline = (method != PROMPT).then(|| Instant::now() + STARTUP_TIMEOUT);
         let mut cancel_sent = false;
+        let mut stall_cancelled_at: Option<Instant> = None;
         let mut heard = Instant::now();
         let mut pointed_out = false;
         loop {
             self.serve_tools();
             let presses = self.interrupts.load(Ordering::SeqCst);
             let stuck = method == PROMPT && self.stuck.1 >= REPEATS;
-            if (presses > 0 || stuck) && method == PROMPT && !cancel_sent {
+            let stalled = method == PROMPT
+                && self
+                    .stall_timeout
+                    .is_some_and(|limit| heard.elapsed() >= limit);
+            if (presses > 0 || stuck || stalled) && method == PROMPT && !cancel_sent {
                 if stuck {
                     self.ui
                         .notice("stopping: the same call keeps being refused or failing");
+                } else if stalled && let Some(limit) = self.stall_timeout {
+                    let running = match self.running.as_str() {
+                        "" => String::new(),
+                        tool => format!(" (last tool: {tool})"),
+                    };
+                    self.ui.notice(&format!(
+                        "cancelling: nothing heard for {}s{running}",
+                        limit.as_secs()
+                    ));
+                    stall_cancelled_at = Some(Instant::now());
+                    self.stall_cancels += 1;
                 }
                 self.transport.send(&json!({
                     "jsonrpc": "2.0",
@@ -1025,6 +1156,12 @@ impl<T: Transport, U: Ui> Client<T, U> {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!("no reply to {method} within {STARTUP_TIMEOUT:?}"),
+                        ));
+                    }
+                    if stall_cancelled_at.is_some_and(|at| at.elapsed() >= self.exit_grace) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "turn stalled and did not respond to cancel",
                         ));
                     }
                     if method == PROMPT && !pointed_out && heard.elapsed() > self.quiet {
@@ -1341,6 +1478,131 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "host hung for {:?} (status={status})",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn turn_watchdog_warns_cancels_and_clears_on_after_agent() {
+        let dir = std::env::temp_dir().join(format!("gemini-rs-watch-turn-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let watch = Arc::new(Watch::default());
+        let mut client = Client::new(DummyTransport, DummyUi, dir.clone());
+        client.hosted = true;
+        client.watch = Some(Arc::clone(&watch));
+        client.quiet = Duration::from_millis(30);
+        client.stall_timeout = Some(Duration::from_millis(120));
+
+        // Before a turn starts, polling does nothing.
+        client.poll_turn_watch();
+        assert_eq!(watch.stalled.load(Ordering::Relaxed), 0);
+        assert!(!watch.cancel.load(Ordering::SeqCst));
+
+        // BeforeAgent starts the watch.
+        client.hook(&json!({"hook_event_name": "BeforeAgent", "prompt": "think hard"}));
+        std::thread::sleep(Duration::from_millis(45));
+        client.poll_turn_watch();
+        assert!(
+            watch.stalled.load(Ordering::Relaxed) >= 1,
+            "expected stall indicator after quiet threshold"
+        );
+        assert!(!watch.cancel.load(Ordering::SeqCst));
+
+        // Keystroke resets the stall timer.
+        watch.keystrokes.fetch_add(1, Ordering::Relaxed);
+        client.poll_turn_watch();
+        assert_eq!(watch.stalled.load(Ordering::Relaxed), 0);
+
+        // Exceeding stall_timeout sets cancel flag once.
+        std::thread::sleep(Duration::from_millis(135));
+        client.poll_turn_watch();
+        assert!(watch.cancel.swap(false, Ordering::SeqCst));
+        assert_eq!(client.stall_cancels(), 1);
+        assert_eq!(watch.stalled.load(Ordering::Relaxed), 0);
+
+        // AfterAgent clears the active turn watch.
+        client.hook(&json!({"hook_event_name": "AfterAgent", "prompt_response": "done"}));
+        std::thread::sleep(Duration::from_millis(135));
+        client.poll_turn_watch();
+        assert!(!watch.cancel.load(Ordering::SeqCst));
+        assert_eq!(client.stall_cancels(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_watchdog_stops_when_transcript_records_cancellation() {
+        let dir =
+            std::env::temp_dir().join(format!("gemini-rs-watch-cancel-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let transcript = dir.join("transcript.jsonl");
+        std::fs::write(&transcript, "{\"type\":\"user\",\"content\":\"hi\"}\n").unwrap();
+
+        let watch = Arc::new(Watch::default());
+        let mut client = Client::new(DummyTransport, DummyUi, PathBuf::from("."));
+        client.hosted = true;
+        client.watch = Some(Arc::clone(&watch));
+        client.quiet = Duration::from_millis(20);
+        client.stall_timeout = Some(Duration::from_millis(50));
+
+        client.hook(&json!({
+            "hook_event_name": "BeforeAgent",
+            "prompt": "hi",
+            "transcript_path": transcript.to_str().unwrap(),
+        }));
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"info\",\"content\":\"Request cancelled.\"}}"
+            )
+            .unwrap();
+        }
+        client.poll_turn_watch();
+        std::thread::sleep(Duration::from_millis(70));
+        client.poll_turn_watch();
+        assert!(!watch.cancel.load(Ordering::SeqCst));
+        assert_eq!(watch.stalled.load(Ordering::Relaxed), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_request_cancels_and_times_out_when_stalled() {
+        struct SilentTransport {
+            sent: Vec<Value>,
+        }
+        impl Transport for SilentTransport {
+            fn send(&mut self, message: &Value) -> io::Result<()> {
+                self.sent.push(message.clone());
+                Ok(())
+            }
+            fn recv(&mut self, _: Option<Duration>) -> io::Result<Value> {
+                std::thread::sleep(Duration::from_millis(10));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "quiet"))
+            }
+        }
+
+        let transport = SilentTransport { sent: Vec::new() };
+        let mut client = Client::new(transport, DummyUi, PathBuf::from("."));
+        client.info.session = "s1".into();
+        client.quiet = Duration::from_millis(20);
+        client.stall_timeout = Some(Duration::from_millis(50));
+        client.exit_grace = Duration::from_millis(50);
+
+        let err = client.request(PROMPT, json!({})).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(client.stall_cancels(), 1);
+        assert!(
+            client
+                .transport
+                .sent
+                .iter()
+                .any(|m| m["method"] == "session/cancel"),
+            "expected session/cancel in {:?}",
+            client.transport.sent
         );
     }
 }

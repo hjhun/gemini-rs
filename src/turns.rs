@@ -164,7 +164,7 @@ impl Journal<'_> {
 
 /// Whether the transcript gained gemini-cli's note of a cancelled turn after
 /// byte `from`. gemini-cli sends tools no word of it.
-fn cancelled(transcript: &Path, from: u64) -> bool {
+pub(crate) fn cancelled(transcript: &Path, from: u64) -> bool {
     let mut added = Vec::new();
     let read = fs::File::open(transcript).and_then(|mut file| {
         file.seek(SeekFrom::Start(from))?;

@@ -16,9 +16,20 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Shared stall-watchdog signals between the host loop and the PTY relay.
+#[derive(Debug, Default)]
+pub struct Watch {
+    /// Seconds the current turn has been quiet (0 when not stalled).
+    pub stalled: Arc<AtomicU64>,
+    /// Incremented on every user keystroke so active input resets the timer.
+    pub keystrokes: AtomicU64,
+    /// Set by the host watchdog to inject Esc into gemini-cli's PTY.
+    pub cancel: AtomicBool,
+}
 
 /// Long enough for gemini-cli to have shown what came before the Enter.
 pub const PAUSE: Duration = Duration::from_millis(80);
@@ -214,6 +225,7 @@ fn show(master: File, look: Look, stop: &AtomicBool) {
         if ready == 0 {
             if let Some(overlay) = &mut overlay {
                 out(&overlay.flush());
+                out(&overlay.tick());
             }
             if stopping.is_some() {
                 break;
@@ -252,11 +264,18 @@ fn forward(
     ours: libc::termios,
     echo: bool,
     stop: &AtomicBool,
+    watch: Option<Arc<Watch>>,
 ) -> io::Result<()> {
     let (master, slave) = (master.as_raw_fd(), slave.as_raw_fd());
     let mut keys = Keys::default();
     let mut buffer = [0; 4096];
     while !stop.load(Ordering::SeqCst) {
+        if watch
+            .as_ref()
+            .is_some_and(|w| w.cancel.swap(false, Ordering::SeqCst))
+        {
+            write_all(master, b"\x1b")?;
+        }
         // The shell puts its own modes back while we are stopped.
         // SAFETY: these only ask about our terminal and process group.
         let foreground = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() };
@@ -293,6 +312,9 @@ fn forward(
         let n = unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
         if n <= 0 {
             break;
+        }
+        if let Some(watch) = &watch {
+            watch.keystrokes.fetch_add(1, Ordering::Relaxed);
         }
         let chunk = &buffer[..n as usize];
         let inner = modes(slave)?;
@@ -331,7 +353,7 @@ pub struct Relay {
 impl Relay {
     /// Returns what gemini is to use, and the relay that serves it. With
     /// `look` given, its footer is painted over.
-    pub fn start(look: Option<Look>) -> io::Result<(Ends, Self)> {
+    pub fn start(look: Option<Look>, watch: Option<Arc<Watch>>) -> io::Result<(Ends, Self)> {
         let before = modes(libc::STDIN_FILENO)?;
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: openpty fills in the descriptors; the name and size are not
@@ -371,7 +393,7 @@ impl Relay {
         let stopped = Arc::clone(&stop);
         let mut threads = vec![thread::spawn(move || {
             // Without a terminal to read there is nothing left to pass on.
-            let _ = forward(master, slave, ours, !painted, &stopped);
+            let _ = forward(master, slave, ours, !painted, &stopped, watch);
         })];
         if let Some(look) = look {
             let stopped = Arc::clone(&stop);

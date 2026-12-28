@@ -255,3 +255,33 @@ fn the_sign_of_a_replaced_prompt_becomes_our_name() {
     let (lines, _) = shown(&footer, 10, 110);
     assert_eq!(lines[0], " ✦ gemini-rs");
 }
+
+#[test]
+fn stalled_turn_is_shown_and_repainted_on_tick() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let stall = Arc::new(AtomicU64::new(0));
+    let look = Look {
+        stall: Some(Arc::clone(&stall)),
+        ..Look::default()
+    };
+    let mut overlay = Overlay::new(20, 110, look);
+    let [_, meters] = after(&mut overlay, "");
+    assert!(!meters.contains("stalled"), "{meters}");
+    assert!(overlay.tick().is_empty());
+
+    stall.store(95, Ordering::Relaxed);
+    let repainted = overlay.tick();
+    assert!(!repainted.is_empty(), "expected repaint on stall change");
+    let text = String::from_utf8_lossy(&repainted);
+    assert!(text.contains("stalled 95s (Esc)"), "{text}");
+    // Unchanged stall counter produces no extra repaint.
+    assert!(overlay.tick().is_empty());
+
+    // Clearing the stall counter repaints without the warning.
+    stall.store(0, Ordering::Relaxed);
+    let cleared = overlay.tick();
+    assert!(!cleared.is_empty());
+    assert!(!String::from_utf8_lossy(&cleared).contains("stalled"));
+}

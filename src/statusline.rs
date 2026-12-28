@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::UnicodeWidthChar;
 
@@ -41,6 +43,8 @@ struct Footer {
     /// the quota's reset.
     effort: Option<String>,
     reset: Option<String>,
+    /// Seconds the current turn has been quiet past the stall threshold.
+    stalled: Option<u64>,
 }
 
 /// How the lines look and what they say beyond gemini-cli's footer.
@@ -51,6 +55,8 @@ pub struct Look {
     pub effort: Option<(String, String)>,
     /// Where the reset times seen on the screen are kept.
     pub resets: Option<PathBuf>,
+    /// Shared stall counter (seconds quiet, 0 when not stalled).
+    pub stall: Option<Arc<AtomicU64>>,
 }
 
 /// When a quota resets, as learned from a line of gemini-cli's screen.
@@ -381,6 +387,11 @@ fn render(footer: &Footer, limit: usize, colour: bool) -> [String; 2] {
         if let Some(reset) = &footer.reset {
             meters.push((MUTED, format!(" ({reset})")));
         }
+        if let Some(secs) = footer.stalled {
+            let style = if secs >= 180 { FULL } else { HIGH };
+            meters.push((MUTED, " │ ".to_string()));
+            meters.push((style, format!("stalled {secs}s (Esc)")));
+        }
         if length(&meters) <= limit {
             break;
         }
@@ -431,6 +442,11 @@ fn paint(screen: &vt100::Screen, look: &Look, resets: &BTreeMap<String, Reset>) 
         .filter(|(model, _)| *model == footer.model)
         .map(|(_, effort)| effort.clone());
     footer.reset = until(resets, &footer.model);
+    footer.stalled = look
+        .stall
+        .as_ref()
+        .map(|s| s.load(Ordering::Relaxed))
+        .filter(|&s| s > 0);
     let (rows, columns) = (screen.size().0.get(), screen.size().1.get());
     let [first, second] = render(&footer, usize::from(columns).saturating_sub(1), look.colour);
     let (cursor_row, cursor_column) = screen.cursor_position();
@@ -497,6 +513,7 @@ pub struct Overlay {
     held: Vec<u8>,
     look: Look,
     resets: BTreeMap<String, Reset>,
+    last_stalled: u64,
 }
 
 impl Overlay {
@@ -509,6 +526,7 @@ impl Overlay {
             held: Vec::new(),
             resets: look.resets.as_deref().map(load).unwrap_or_default(),
             look,
+            last_stalled: 0,
         }
     }
 
@@ -535,6 +553,11 @@ impl Overlay {
             self.screen.process(&rest[..at]);
             out.extend_from_slice(&rest[..at]);
             self.learn();
+            self.last_stalled = self
+                .look
+                .stall
+                .as_ref()
+                .map_or(0, |s| s.load(Ordering::Relaxed));
             out.extend(paint(self.screen.screen(), &self.look, &self.resets).unwrap_or_default());
             self.screen.process(&rest[at..at + end]);
             out.extend_from_slice(&rest[at..at + end]);
@@ -568,6 +591,20 @@ impl Overlay {
         let held = std::mem::take(&mut self.held);
         self.screen.process(&held);
         held
+    }
+
+    /// Repaints the footer when the stall timer changes while gemini-cli is quiet.
+    pub fn tick(&mut self) -> Vec<u8> {
+        let stalled = self
+            .look
+            .stall
+            .as_ref()
+            .map_or(0, |s| s.load(Ordering::Relaxed));
+        if stalled == self.last_stalled {
+            return Vec::new();
+        }
+        self.last_stalled = stalled;
+        paint(self.screen.screen(), &self.look, &self.resets).unwrap_or_default()
     }
 }
 

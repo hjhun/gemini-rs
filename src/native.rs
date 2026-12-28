@@ -5,7 +5,7 @@ use crate::client::{Client, Transport, Ui};
 use crate::mcp::Endpoint;
 use crate::policy::ToolRequest;
 use crate::process::{self, INTERRUPTS};
-use crate::relay::Relay;
+use crate::relay::{Relay, Watch};
 use crate::rules;
 use crate::sandbox;
 use crate::session::{self, Setup};
@@ -22,7 +22,13 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// gemini-cli's HTTP headers timeout env var; lower than its 60s default so
+/// stalled initial connections fail fast unless the user configured it.
+const HEADERS_TIMEOUT_ENV: &str = "GEMINI_API_HEADERS_TIMEOUT_MS";
+const DEFAULT_HEADERS_TIMEOUT_MS: &str = "30000";
 
 /// The extension, and the MCP server in it. The server is not named like the one
 /// of an ACP session, which may load this extension too.
@@ -191,6 +197,9 @@ impl Host {
     }
     pub fn set_permissions(&mut self, permissions: crate::permissions::Permissions) {
         self.0.permissions = permissions;
+    }
+    pub fn set_stall_timeout(&mut self, timeout: Option<Duration>) {
+        self.0.stall_timeout = timeout;
     }
 }
 
@@ -600,6 +609,9 @@ pub fn run(
 
     let mut command = Command::new(&setup.agent);
     command.current_dir(workspace);
+    if std::env::var_os(HEADERS_TIMEOUT_ENV).is_none() {
+        command.env(HEADERS_TIMEOUT_ENV, DEFAULT_HEADERS_TIMEOUT_MS);
+    }
     if force_file_storage {
         command.env(process::FORCE_FILE_STORAGE, "true");
     }
@@ -644,6 +656,7 @@ pub fn run(
     }
     let mut typing = None;
     if relay && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        let watch = Arc::new(Watch::default());
         let look = statusline.then(|| Look {
             colour: std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty()),
             effort: Some((
@@ -651,13 +664,15 @@ pub fn run(
                 thinking::level(&home, workspace),
             )),
             resets: Some(state::dir().join("resets.json")),
+            stall: Some(Arc::clone(&watch.stalled)),
         });
-        match Relay::start(look) {
+        match Relay::start(look, Some(Arc::clone(&watch))) {
             Ok((ends, relay)) => {
                 command.stdin(ends.input);
                 if let Some((output, errors)) = ends.output {
                     command.stdout(output).stderr(errors);
                 }
+                host.0.watch = Some(watch);
                 typing = Some(relay);
             }
             Err(error) => eprintln!("gemini-rs: typing goes to gemini as it is: {error}"),

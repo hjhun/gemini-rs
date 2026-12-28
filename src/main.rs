@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 const USAGE: &str = "usage: gemini-rs [options]
 
@@ -59,6 +60,9 @@ and commands. -p, --parallel and --classic use gemini-rs's own line interface.
   -y, --yolo             run every call without asking; deny rules still hold
       --verify <cmd>     after a turn that changes something, this must pass
       --retries <n>      fixes to ask for when it fails (default: 3)
+      --stall-timeout <s>
+                         cancel a turn automatically after this many quiet
+                         seconds (statusline always warns after 90s; 0 = off)
       --sandbox          run commands under bwrap: only the workspace and /tmp
                          can be written and there is no network; see
                          \"sandbox\" in permissions.json
@@ -105,6 +109,7 @@ struct Options {
     yolo: bool,
     verify: Option<String>,
     retries: u32,
+    stall_timeout: Option<Duration>,
     rules: bool,
     subagents: bool,
     parallel: Option<PathBuf>,
@@ -141,6 +146,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
         yolo: false,
         verify: None,
         retries: 3,
+        stall_timeout: None,
         rules: true,
         subagents: true,
         parallel: None,
@@ -172,6 +178,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Options>, Stri
             "-y" | "--yolo" => options.yolo = true,
             "--verify" => options.verify = Some(value()?),
             "--retries" => options.retries = number(value()?)?,
+            "--stall-timeout" => {
+                let secs: u64 = value()?
+                    .parse()
+                    .map_err(|_| "not a number for --stall-timeout".to_string())?;
+                options.stall_timeout = (secs > 0).then(|| Duration::from_secs(secs));
+            }
             "--no-rules" => options.rules = false,
             "--no-subagents" => options.subagents = false,
             "--install-rules" => {
@@ -258,6 +270,7 @@ fn connect(options: &Options, workspace: &Path, restart: Option<&str>) -> io::Re
     client.permissions = permissions(workspace)?;
     client.check = options.verify.clone();
     client.on_edit = options.on_edit.clone();
+    client.stall_timeout = options.stall_timeout;
     let resume = match restart.or(options.resume.as_deref()) {
         Some(id) => Some(id.to_string()),
         None if options.continue_last => Some(
@@ -752,6 +765,7 @@ fn screen(options: &Options, workspace: &Path) -> io::Result<bool> {
             host.set_verify(options.verify.clone(), options.retries);
             host.set_yolo(options.yolo);
             host.set_permissions(permissions);
+            host.set_stall_timeout(options.stall_timeout);
         },
     )
 }
